@@ -22,6 +22,7 @@ pose = mp_pose.Pose(
 camera = None
 is_recording = False
 frame_lock = Lock()
+camera_lock = Lock()
 current_frame = None
 pose_data = []
 output_file = None
@@ -37,43 +38,91 @@ def init_camera():
     try:
         # Try using picamera2 (modern API)
         from picamera2 import Picamera2
+        print("Initializing camera...")
         camera = Picamera2()
-        camera.configure(camera.create_video_configuration(
-            main={"size": (640, 480), "format": "RGB888"}
-        ))
-        camera.start()
-        return True
+        
+        # Try configurations in order (like pi-gait)
+        configs = [
+            lambda: camera.create_video_configuration(
+                main={"size": (640, 480), "format": "RGB888"},
+                controls={"FrameRate": 30}
+            ),
+            lambda: camera.create_video_configuration(
+                main={"size": (640, 480), "format": "XRGB8888"},
+                controls={"FrameRate": 30}
+            ),
+            lambda: camera.create_video_configuration(
+                main={"size": (640, 480)},
+                controls={"FrameRate": 30}
+            ),
+            lambda: camera.create_video_configuration(),
+        ]
+        
+        for config_func in configs:
+            try:
+                video_config = config_func()
+                camera.configure(video_config)
+                camera.start()
+                # Wait a moment for camera to stabilize
+                time.sleep(1.0)
+                print("Camera initialized successfully")
+                return True
+            except Exception as e:
+                print(f"Config failed: {e}")
+                continue  # Try next config
+        
+        # All configs failed
+        print("All camera configurations failed")
+        camera = None
+        return False
     except ImportError:
         # Fallback to OpenCV if picamera2 is not available
+        print("picamera2 not available, trying OpenCV...")
         try:
             camera = cv2.VideoCapture(0)
             camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            time.sleep(1.0)  # Wait for camera to stabilize
             return True
         except Exception as e:
             print(f"Error initializing camera: {e}")
+            camera = None
             return False
     except Exception as e:
         print(f"Error initializing camera: {e}")
+        import traceback
+        traceback.print_exc()
+        camera = None
         return False
 
 def get_frame():
     """Capture a frame from the camera"""
-    global current_frame, camera
+    global camera
     try:
-        if hasattr(camera, 'capture_array'):
-            # picamera2
-            frame = camera.capture_array()
-            # picamera2 returns RGB, MediaPipe expects RGB
-            return frame
-        else:
-            # OpenCV
-            ret, frame = camera.read()
-            if ret:
-                # Convert BGR to RGB for MediaPipe
-                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        with camera_lock:
+            if camera is None:
+                return None
+            
+            # Check if it's picamera2 (has capture_array method)
+            if hasattr(camera, 'capture_array'):
+                # picamera2
+                frame = camera.capture_array()
+                # Handle different frame formats
+                if frame.shape[2] == 4:  # XRGB8888 format (4 channels)
+                    frame = frame[:, :, :3]  # Take first 3 channels (RGB)
+                elif len(frame.shape) != 3 or frame.shape[2] != 3:
+                    if len(frame.shape) == 2:  # Grayscale
+                        frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
+                # picamera2 returns RGB, MediaPipe expects RGB
                 return frame
-            return None
+            else:
+                # OpenCV
+                ret, frame = camera.read()
+                if ret:
+                    # Convert BGR to RGB for MediaPipe
+                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    return frame
+                return None
     except Exception as e:
         print(f"Error capturing frame: {e}")
         return None
@@ -232,17 +281,15 @@ def stop_session():
 def get_status():
     """Get current session status"""
     global is_recording, output_file, camera, current_frame
-    # Check if camera is working by seeing if we can get frames
-    camera_working = False
-    if camera is not None:
-        test_frame = get_frame()
-        camera_working = test_frame is not None
+    # Check if camera is working by checking if we're receiving frames
+    camera_initialized = camera is not None
+    camera_working = camera_initialized and current_frame is not None
     
     return jsonify({
         'is_recording': is_recording,
         'output_file': output_file,
         'frames_recorded': len(pose_data) if pose_data else 0,
-        'camera_initialized': camera is not None,
+        'camera_initialized': camera_initialized,
         'camera_working': camera_working
     })
 
