@@ -7,6 +7,7 @@ import os
 from datetime import datetime
 from threading import Thread, Lock
 import time
+from picamera2 import Picamera2
 
 app = Flask(__name__)
 
@@ -26,22 +27,36 @@ camera_lock = Lock()
 current_frame = None
 pose_data = []
 output_file = None
-recording_thread = None
 
 # Output directory
 OUTPUT_DIR = 'output'
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-def init_camera():
-    """Initialize the Raspberry Pi camera"""
+def close_camera():
+    """Safely close camera"""
     global camera
+    if camera:
+        try:
+            camera.stop()
+        except:
+            pass
+        try:
+            camera.close()
+        except:
+            pass
+        camera = None
+
+def init_camera():
+    """Initialize Raspberry Pi Camera Module"""
+    global camera
+    close_camera()
+    time.sleep(1.0)
+    
     try:
-        # Try using picamera2 (modern API)
-        from picamera2 import Picamera2
-        print("Found picamera2, initializing camera...")
+        print("Initializing camera...")
         camera = Picamera2()
         
-        # Try configurations in order (like pi-gait)
+        # Try configurations in order
         configs = [
             lambda: camera.create_video_configuration(
                 main={"size": (640, 480), "format": "RGB888"},
@@ -63,8 +78,6 @@ def init_camera():
                 video_config = config_func()
                 camera.configure(video_config)
                 camera.start()
-                # Wait a moment for camera to stabilize
-                time.sleep(1.0)
                 print("Camera initialized successfully")
                 return True
             except Exception as e:
@@ -73,40 +86,15 @@ def init_camera():
         
         # All configs failed
         print("All camera configurations failed")
+        close_camera()
         camera = None
         return False
-    except ImportError as e:
-        # Fallback to OpenCV if picamera2 is not available
-        print("=" * 50)
-        print("WARNING: picamera2 not available!")
-        print("=" * 50)
-        print("picamera2 is required for Raspberry Pi camera module.")
-        print("This usually means:")
-        print("  1. You're not in the virtual environment (run: source venv/bin/activate)")
-        print("  2. picamera2 isn't installed (run: pip install picamera2)")
-        print("  3. You're not on a Raspberry Pi (picamera2 only works on Raspberry Pi)")
-        print("")
-        print("Falling back to OpenCV (USB cameras only)...")
-        print("=" * 50)
-        try:
-            camera = cv2.VideoCapture(0)
-            if not camera.isOpened():
-                print("ERROR: Could not open camera with OpenCV either!")
-                camera = None
-                return False
-            camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            time.sleep(1.0)  # Wait for camera to stabilize
-            print("OpenCV camera opened successfully (USB camera)")
-            return True
-        except Exception as e2:
-            print(f"Error initializing camera with OpenCV: {e2}")
-            camera = None
-            return False
+        
     except Exception as e:
-        print(f"Error initializing camera: {e}")
+        print(f"Camera initialization error: {e}")
         import traceback
         traceback.print_exc()
+        close_camera()
         camera = None
         return False
 
@@ -118,26 +106,15 @@ def get_frame():
             if camera is None:
                 return None
             
-            # Check if it's picamera2 (has capture_array method)
-            if hasattr(camera, 'capture_array'):
-                # picamera2
-                frame = camera.capture_array()
-                # Handle different frame formats
-                if frame.shape[2] == 4:  # XRGB8888 format (4 channels)
-                    frame = frame[:, :, :3]  # Take first 3 channels (RGB)
-                elif len(frame.shape) != 3 or frame.shape[2] != 3:
-                    if len(frame.shape) == 2:  # Grayscale
-                        frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
-                # picamera2 returns RGB, MediaPipe expects RGB
-                return frame
-            else:
-                # OpenCV
-                ret, frame = camera.read()
-                if ret:
-                    # Convert BGR to RGB for MediaPipe
-                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    return frame
-                return None
+            frame = camera.capture_array()
+            # Handle different frame formats
+            if frame.shape[2] == 4:  # XRGB8888 format (4 channels)
+                frame = frame[:, :, :3]  # Take first 3 channels (RGB)
+            elif len(frame.shape) != 3 or frame.shape[2] != 3:
+                if len(frame.shape) == 2:  # Grayscale
+                    frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
+            # picamera2 returns RGB, MediaPipe expects RGB
+            return frame
     except Exception as e:
         print(f"Error capturing frame: {e}")
         return None
@@ -309,42 +286,17 @@ def get_status():
     })
 
 if __name__ == '__main__':
-    # Check if running in virtual environment
-    import sys
-    in_venv = (hasattr(sys, 'real_prefix') or 
-              (hasattr(sys, 'base_prefix') and sys.base_prefix != sys.prefix))
-    if not in_venv:
-        print("=" * 60)
-        print("WARNING: Not running in a virtual environment!")
-        print("=" * 60)
-        print("To activate the virtual environment, run:")
-        print("  source venv/bin/activate")
-        print("")
-        print("Continuing anyway, but packages may not be found...")
-        print("=" * 60)
-        print("")
-    
-    # Try to import picamera2 to give early warning
-    try:
-        import picamera2
-        print("✓ picamera2 module found")
-    except ImportError:
-        print("✗ picamera2 module not found")
-        print("  Install with: pip install picamera2")
-        print("  Or run: ./setup.sh")
-        print("")
-    
     print("Initializing camera...")
     if init_camera():
-        if camera and hasattr(camera, 'capture_array'):
-            print("✓ Camera initialized successfully (picamera2)")
-        else:
-            print("✓ Camera initialized successfully (OpenCV - USB camera)")
+        print("✓ Camera initialized successfully")
         print("Starting web server on http://0.0.0.0:5000")
         # Start a thread to continuously capture and process frames
         capture_thread = Thread(target=video_capture_worker, daemon=True)
         capture_thread.start()
-        app.run(host='0.0.0.0', port=5000, threaded=True, debug=False)
+        try:
+            app.run(host='0.0.0.0', port=5000, threaded=True, debug=False)
+        finally:
+            close_camera()
     else:
         print("=" * 60)
         print("ERROR: Failed to initialize camera!")
