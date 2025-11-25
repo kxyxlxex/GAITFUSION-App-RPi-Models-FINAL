@@ -23,8 +23,18 @@ sudo apt-get update
 # Install system dependencies (only what's not in base OS)
 echo ""
 echo "Step 2: Installing system dependencies..."
-echo "  - python3-pip (if not already installed)"
+echo "  - python3-pip and python3-venv"
 sudo apt-get install -y python3-pip python3-venv
+echo "  - libcamera (system-level dependency required for picamera2)"
+sudo apt-get install -y python3-libcamera python3-kms++
+
+# Check if picamera2 is available via apt (recommended on newer Raspberry Pi OS)
+if apt-cache show python3-picamera2 &>/dev/null; then
+    echo "  - python3-picamera2 (via apt)"
+    sudo apt-get install -y python3-picamera2
+else
+    echo "  - Note: picamera2 will be installed via pip (requires libcamera from above)"
+fi
 
 # Create virtual environment
 echo ""
@@ -33,7 +43,8 @@ if [ -d "venv" ]; then
     echo "  - Virtual environment already exists, removing old one..."
     rm -rf venv
 fi
-python3 -m venv venv
+echo "  - Creating venv with --system-site-packages (required for libcamera access)"
+python3 -m venv --system-site-packages venv
 
 # Activate virtual environment
 echo ""
@@ -41,8 +52,12 @@ echo "Step 4: Activating virtual environment and installing Python packages..."
 source venv/bin/activate
 
 # Install Python dependencies from requirements.txt
+echo "  - Installing Python packages from requirements.txt"
 pip install --upgrade pip
 pip install -r requirements.txt
+
+# Note: picamera2 from pip will use the system-installed libcamera
+# If picamera2 was installed via apt above, pip will skip it (already installed)
 
 # Deactivate virtual environment (for script completion)
 deactivate

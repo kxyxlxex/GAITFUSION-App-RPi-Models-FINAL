@@ -38,7 +38,7 @@ def init_camera():
     try:
         # Try using picamera2 (modern API)
         from picamera2 import Picamera2
-        print("Initializing camera...")
+        print("Found picamera2, initializing camera...")
         camera = Picamera2()
         
         # Try configurations in order (like pi-gait)
@@ -75,17 +75,32 @@ def init_camera():
         print("All camera configurations failed")
         camera = None
         return False
-    except ImportError:
+    except ImportError as e:
         # Fallback to OpenCV if picamera2 is not available
-        print("picamera2 not available, trying OpenCV...")
+        print("=" * 50)
+        print("WARNING: picamera2 not available!")
+        print("=" * 50)
+        print("picamera2 is required for Raspberry Pi camera module.")
+        print("This usually means:")
+        print("  1. You're not in the virtual environment (run: source venv/bin/activate)")
+        print("  2. picamera2 isn't installed (run: pip install picamera2)")
+        print("  3. You're not on a Raspberry Pi (picamera2 only works on Raspberry Pi)")
+        print("")
+        print("Falling back to OpenCV (USB cameras only)...")
+        print("=" * 50)
         try:
             camera = cv2.VideoCapture(0)
+            if not camera.isOpened():
+                print("ERROR: Could not open camera with OpenCV either!")
+                camera = None
+                return False
             camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
             time.sleep(1.0)  # Wait for camera to stabilize
+            print("OpenCV camera opened successfully (USB camera)")
             return True
-        except Exception as e:
-            print(f"Error initializing camera: {e}")
+        except Exception as e2:
+            print(f"Error initializing camera with OpenCV: {e2}")
             camera = None
             return False
     except Exception as e:
@@ -294,13 +309,49 @@ def get_status():
     })
 
 if __name__ == '__main__':
+    # Check if running in virtual environment
+    import sys
+    in_venv = (hasattr(sys, 'real_prefix') or 
+              (hasattr(sys, 'base_prefix') and sys.base_prefix != sys.prefix))
+    if not in_venv:
+        print("=" * 60)
+        print("WARNING: Not running in a virtual environment!")
+        print("=" * 60)
+        print("To activate the virtual environment, run:")
+        print("  source venv/bin/activate")
+        print("")
+        print("Continuing anyway, but packages may not be found...")
+        print("=" * 60)
+        print("")
+    
+    # Try to import picamera2 to give early warning
+    try:
+        import picamera2
+        print("✓ picamera2 module found")
+    except ImportError:
+        print("✗ picamera2 module not found")
+        print("  Install with: pip install picamera2")
+        print("  Or run: ./setup.sh")
+        print("")
+    
     print("Initializing camera...")
     if init_camera():
-        print("Camera initialized successfully")
+        if camera and hasattr(camera, 'capture_array'):
+            print("✓ Camera initialized successfully (picamera2)")
+        else:
+            print("✓ Camera initialized successfully (OpenCV - USB camera)")
         print("Starting web server on http://0.0.0.0:5000")
         # Start a thread to continuously capture and process frames
         capture_thread = Thread(target=video_capture_worker, daemon=True)
         capture_thread.start()
         app.run(host='0.0.0.0', port=5000, threaded=True, debug=False)
     else:
-        print("Failed to initialize camera. Please check your camera connection.")
+        print("=" * 60)
+        print("ERROR: Failed to initialize camera!")
+        print("=" * 60)
+        print("Troubleshooting:")
+        print("  1. Make sure the camera is connected")
+        print("  2. Enable camera in raspi-config: sudo raspi-config")
+        print("  3. Activate virtual environment: source venv/bin/activate")
+        print("  4. Install dependencies: ./setup.sh")
+        print("=" * 60)
