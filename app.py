@@ -9,6 +9,13 @@ from threading import Thread, Lock
 import time
 from picamera2 import Picamera2
 
+# Try to import Transform - may not be available in all versions
+try:
+    from libcamera import Transform
+    HAS_TRANSFORM = True
+except ImportError:
+    HAS_TRANSFORM = False
+
 app = Flask(__name__)
 
 # MediaPipe setup
@@ -57,7 +64,32 @@ def init_camera():
         camera = Picamera2()
         
         # Try configurations in order
-        configs = [
+        # Explicitly pass transform to avoid internal attribute errors
+        configs = []
+        
+        if HAS_TRANSFORM:
+            # Try with explicit Transform(0) - no rotation
+            configs.extend([
+                lambda: camera.create_video_configuration(
+                    main={"size": (640, 480), "format": "RGB888"},
+                    controls={"FrameRate": 30},
+                    transform=Transform(0)
+                ),
+                lambda: camera.create_video_configuration(
+                    main={"size": (640, 480), "format": "XRGB8888"},
+                    controls={"FrameRate": 30},
+                    transform=Transform(0)
+                ),
+                lambda: camera.create_video_configuration(
+                    main={"size": (640, 480)},
+                    controls={"FrameRate": 30},
+                    transform=Transform(0)
+                ),
+                lambda: camera.create_video_configuration(transform=Transform(0)),
+            ])
+        
+        # Also try without transform parameter
+        configs.extend([
             lambda: camera.create_video_configuration(
                 main={"size": (640, 480), "format": "RGB888"},
                 controls={"FrameRate": 30}
@@ -71,17 +103,32 @@ def init_camera():
                 controls={"FrameRate": 30}
             ),
             lambda: camera.create_video_configuration(),
-        ]
+        ])
         
-        for config_func in configs:
+        for i, config_func in enumerate(configs):
             try:
                 video_config = config_func()
+                # Ensure transform attribute exists before configure() - 
+                # picamera2's configure() may access it internally
+                if not hasattr(video_config, 'transform'):
+                    try:
+                        if HAS_TRANSFORM:
+                            setattr(video_config, 'transform', Transform(0))
+                        else:
+                            # Try setting to 0 or None as fallback
+                            setattr(video_config, 'transform', 0)
+                    except:
+                        pass
                 camera.configure(video_config)
                 camera.start()
-                print("Camera initialized successfully")
+                print(f"Camera initialized successfully (config {i+1})")
                 return True
             except Exception as e:
-                print(f"Config failed: {e}")
+                error_msg = str(e)
+                if 'transform' in error_msg.lower():
+                    print(f"Config {i+1} failed (transform issue): {error_msg}")
+                else:
+                    print(f"Config {i+1} failed: {error_msg}")
                 continue  # Try next config
         
         # All configs failed

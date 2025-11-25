@@ -36,6 +36,15 @@ else
     echo "  - Note: picamera2 will be installed via pip (requires libcamera from above)"
 fi
 
+# Upgrade system packages to ensure latest versions (fixes camera compatibility issues)
+echo ""
+echo "Step 2b: Upgrading camera-related system packages..."
+echo "  - Upgrading python3-libcamera and python3-picamera2 (if installed via apt)"
+sudo apt-get upgrade -y python3-libcamera python3-kms++ || true
+if apt-cache show python3-picamera2 &>/dev/null; then
+    sudo apt-get upgrade -y python3-picamera2 || true
+fi
+
 # Create virtual environment
 echo ""
 echo "Step 3: Creating virtual environment..."
@@ -56,8 +65,12 @@ echo "  - Installing Python packages from requirements.txt"
 pip install --upgrade pip
 pip install -r requirements.txt
 
+# Upgrade picamera2 to latest version (fixes camera compatibility issues)
+echo "  - Upgrading picamera2 to latest version"
+pip install --upgrade picamera2
+
 # Note: picamera2 from pip will use the system-installed libcamera
-# If picamera2 was installed via apt above, pip will skip it (already installed)
+# If picamera2 was installed via apt above, pip upgrade will update it anyway
 
 # Deactivate virtual environment (for script completion)
 deactivate
