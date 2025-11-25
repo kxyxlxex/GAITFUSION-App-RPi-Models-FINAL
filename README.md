@@ -47,21 +47,37 @@ To connect this project to your own GitHub repository, see [GITHUB_SETUP.md](GIT
 
 ## Usage
 
-1. **Start the web server:**
-   ```bash
-   python3 app.py
-   ```
+### Running the Web Server
 
-2. **Access the web interface:**
-   - On the Raspberry Pi: Open `http://localhost:5000` in a browser
-   - From another device: Open `http://<raspberry-pi-ip>:5000` in a browser
-     (Find your Pi's IP address with `hostname -I`)
+The app runs as a local web server on your Raspberry Pi. You can start it in several ways:
 
-3. **Use the interface:**
-   - The video stream will automatically start showing the camera feed with pose landmarks overlay
-   - Click "Start Session" to begin recording pose estimation data
-   - Click "Stop Session" to save the recorded data to a JSON file
-   - Output files are saved in the `output/` directory
+**Simple start:**
+```bash
+python3 app.py
+```
+
+**Using the startup script:**
+```bash
+./start_server.sh
+```
+
+### Accessing the Web Interface
+
+Once running, the server will be available at:
+- **On the Pi itself:** `http://localhost:5000`
+- **From other devices:** `http://<raspberry-pi-ip>:5000`
+  - Find your Pi's IP with: `hostname -I`
+
+### Using the Interface
+
+- The video stream automatically shows the camera feed with pose landmarks overlay
+- Click "Start Session" to begin recording pose estimation data
+- Click "Stop Session" to save the recorded data to a JSON file
+- Output files are saved in the `output/` directory
+
+### Running as a Service (Auto-start on Boot)
+
+To automatically start Pi Fog when your Raspberry Pi boots, see [RUNNING.md](RUNNING.md) for detailed instructions on setting up a systemd service.
 
 ## Output Format
 
@@ -107,9 +123,12 @@ pi-fog/
 │   └── index.html      # Web interface
 ├── output/             # Saved pose estimation data (created automatically)
 ├── setup.sh            # Automated setup script (minimal dependencies)
+├── start_server.sh     # Convenience startup script
+├── pi-fog.service      # Systemd service file (for auto-start)
 ├── requirements.txt    # Python dependencies
 ├── README.md           # This file
 ├── SETUP.md            # Detailed setup instructions
+├── RUNNING.md          # Detailed running instructions
 └── GITHUB_SETUP.md     # GitHub connection guide
 ```
 
