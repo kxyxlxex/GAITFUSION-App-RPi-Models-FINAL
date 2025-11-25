@@ -24,40 +24,32 @@ sudo apt-get update
 echo ""
 echo "Step 2: Installing system dependencies..."
 echo "  - python3-pip (if not already installed)"
-sudo apt-get install -y python3-pip
+sudo apt-get install -y python3-pip python3-venv
 
-# Check if picamera2 is available via apt (recommended on newer Raspberry Pi OS)
-if apt-cache show python3-picamera2 &>/dev/null; then
-    echo "  - python3-picamera2 (via apt)"
-    sudo apt-get install -y python3-picamera2
-else
-    echo "  - Note: picamera2 will be installed via pip"
-fi
-
-# Install Python dependencies
+# Create virtual environment
 echo ""
-echo "Step 3: Installing Python packages..."
-echo "  - Flask (web framework)"
-pip3 install --user Flask==3.0.0
-
-echo "  - opencv-python (computer vision)"
-pip3 install --user opencv-python==4.8.1.78
-
-echo "  - numpy (numerical computing)"
-pip3 install --user numpy==1.24.3
-
-echo "  - mediapipe (pose estimation)"
-pip3 install --user mediapipe==0.10.8
-
-# Install picamera2 via pip if not installed via apt
-if ! python3 -c "import picamera2" 2>/dev/null; then
-    echo "  - picamera2 (camera interface)"
-    pip3 install --user picamera2==0.3.12
+echo "Step 3: Creating virtual environment..."
+if [ -d "venv" ]; then
+    echo "  - Virtual environment already exists, removing old one..."
+    rm -rf venv
 fi
+python3 -m venv venv
+
+# Activate virtual environment
+echo ""
+echo "Step 4: Activating virtual environment and installing Python packages..."
+source venv/bin/activate
+
+# Install Python dependencies from requirements.txt
+pip install --upgrade pip
+pip install -r requirements.txt
+
+# Deactivate virtual environment (for script completion)
+deactivate
 
 # Create output directory
 echo ""
-echo "Step 4: Creating output directory..."
+echo "Step 5: Creating output directory..."
 mkdir -p output
 chmod 755 output
 
@@ -67,7 +59,11 @@ echo "Setup completed successfully!"
 echo "=========================================="
 echo ""
 echo "To run the application:"
+echo "  source venv/bin/activate"
 echo "  python3 app.py"
+echo ""
+echo "Or use the start_server.sh script:"
+echo "  ./start_server.sh"
 echo ""
 echo "The web interface will be available at:"
 echo "  http://localhost:5000"
