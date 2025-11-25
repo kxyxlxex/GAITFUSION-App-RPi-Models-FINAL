@@ -144,6 +144,14 @@
             animation: pulse 2s infinite;
         }
 
+        .status-value.camera-working {
+            color: #38ef7d;
+        }
+
+        .status-value.camera-error {
+            color: #eb3349;
+        }
+
         @keyframes pulse {
             0%, 100% { opacity: 1; }
             50% { opacity: 0.5; }
@@ -221,7 +229,11 @@
 
             <div class="status">
                 <div class="status-item">
-                    <span class="status-label">Status:</span>
+                    <span class="status-label">Camera Status:</span>
+                    <span id="cameraStatus" class="status-value">Checking...</span>
+                </div>
+                <div class="status-item">
+                    <span class="status-label">Session Status:</span>
                     <span id="statusValue" class="status-value">Idle</span>
                 </div>
                 <div class="status-item">
@@ -326,6 +338,7 @@
                     const data = await response.json();
                     
                     document.getElementById('framesRecorded').textContent = data.frames_recorded || 0;
+                    updateCameraStatus(data);
                     
                     if (!data.is_recording && document.getElementById('statusValue').textContent === 'Recording') {
                         document.getElementById('startBtn').disabled = false;
@@ -347,11 +360,27 @@
             }
         }
 
+        function updateCameraStatus(data) {
+            const cameraStatusEl = document.getElementById('cameraStatus');
+            if (data.camera_initialized && data.camera_working) {
+                cameraStatusEl.textContent = '✓ Working';
+                cameraStatusEl.className = 'status-value camera-working';
+            } else if (data.camera_initialized && !data.camera_working) {
+                cameraStatusEl.textContent = '✗ Not receiving frames';
+                cameraStatusEl.className = 'status-value camera-error';
+            } else {
+                cameraStatusEl.textContent = '✗ Not initialized';
+                cameraStatusEl.className = 'status-value camera-error';
+            }
+        }
+
         // Initial status check
         window.addEventListener('load', () => {
             fetch('/status')
                 .then(response => response.json())
                 .then(data => {
+                    updateCameraStatus(data);
+                    
                     if (data.is_recording) {
                         document.getElementById('startBtn').disabled = true;
                         document.getElementById('stopBtn').disabled = false;
@@ -364,7 +393,19 @@
                     }
                     document.getElementById('framesRecorded').textContent = data.frames_recorded || 0;
                 })
-                .catch(error => console.error('Error loading status:', error));
+                .catch(error => {
+                    console.error('Error loading status:', error);
+                    document.getElementById('cameraStatus').textContent = '✗ Error checking status';
+                    document.getElementById('cameraStatus').className = 'status-value camera-error';
+                });
+            
+            // Check camera status periodically
+            setInterval(() => {
+                fetch('/status')
+                    .then(response => response.json())
+                    .then(data => updateCameraStatus(data))
+                    .catch(error => console.error('Error checking camera status:', error));
+            }, 3000); // Check every 3 seconds
         });
     </script>
 </body>

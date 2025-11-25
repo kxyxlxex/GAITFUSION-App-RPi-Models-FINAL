@@ -231,11 +231,19 @@ def stop_session():
 @app.route('/status', methods=['GET'])
 def get_status():
     """Get current session status"""
-    global is_recording, output_file
+    global is_recording, output_file, camera, current_frame
+    # Check if camera is working by seeing if we can get frames
+    camera_working = False
+    if camera is not None:
+        test_frame = get_frame()
+        camera_working = test_frame is not None
+    
     return jsonify({
         'is_recording': is_recording,
         'output_file': output_file,
-        'frames_recorded': len(pose_data) if pose_data else 0
+        'frames_recorded': len(pose_data) if pose_data else 0,
+        'camera_initialized': camera is not None,
+        'camera_working': camera_working
     })
 
 if __name__ == '__main__':
