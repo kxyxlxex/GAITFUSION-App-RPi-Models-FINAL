@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pi Fog - Pose Estimation</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 20px;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+            overflow: hidden;
+        }
+
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 30px;
+            text-align: center;
+        }
+
+        .header h1 {
+            font-size: 2.5em;
+            margin-bottom: 10px;
+        }
+
+        .header p {
+            font-size: 1.1em;
+            opacity: 0.9;
+        }
+
+        .content {
+            padding: 30px;
+        }
+
+        .video-container {
+            background: #000;
+            border-radius: 15px;
+            overflow: hidden;
+            margin-bottom: 30px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
+            position: relative;
+            aspect-ratio: 4/3;
+        }
+
+        .video-container img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            display: block;
+        }
+
+        .controls {
+            display: flex;
+            gap: 15px;
+            justify-content: center;
+            margin-bottom: 30px;
+            flex-wrap: wrap;
+        }
+
+        .btn {
+            padding: 15px 30px;
+            font-size: 1.1em;
+            border: none;
+            border-radius: 10px;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.2);
+        }
+
+        .btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 20px rgba(0, 0, 0, 0.3);
+        }
+
+        .btn:active {
+            transform: translateY(0);
+        }
+
+        .btn-start {
+            background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
+            color: white;
+        }
+
+        .btn-stop {
+            background: linear-gradient(135deg, #eb3349 0%, #f45c43 100%);
+            color: white;
+        }
+
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+            transform: none;
+        }
+
+        .status {
+            background: #f8f9fa;
+            border-radius: 10px;
+            padding: 20px;
+            margin-bottom: 20px;
+        }
+
+        .status-item {
+            display: flex;
+            justify-content: space-between;
+            padding: 10px 0;
+            border-bottom: 1px solid #e9ecef;
+        }
+
+        .status-item:last-child {
+            border-bottom: none;
+        }
+
+        .status-label {
+            font-weight: 600;
+            color: #495057;
+        }
+
+        .status-value {
+            color: #667eea;
+            font-weight: 700;
+        }
+
+        .status-value.recording {
+            color: #eb3349;
+            animation: pulse 2s infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+
+        .info {
+            background: #e7f3ff;
+            border-left: 4px solid #667eea;
+            padding: 15px;
+            border-radius: 5px;
+            margin-top: 20px;
+        }
+
+        .info h3 {
+            color: #667eea;
+            margin-bottom: 10px;
+        }
+
+        .info ul {
+            margin-left: 20px;
+            color: #495057;
+        }
+
+        .info li {
+            margin: 5px 0;
+        }
+
+        .notification {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            padding: 15px 25px;
+            border-radius: 10px;
+            color: white;
+            font-weight: 600;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            z-index: 1000;
+            transform: translateX(400px);
+            transition: transform 0.3s ease;
+        }
+
+        .notification.show {
+            transform: translateX(0);
+        }
+
+        .notification.success {
+            background: #38ef7d;
+        }
+
+        .notification.error {
+            background: #eb3349;
+        }
+
+        .notification.info {
+            background: #667eea;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🎥 Pi Fog</h1>
+            <p>Raspberry Pi Camera with MediaPipe Pose Estimation</p>
+        </div>
+
+        <div class="content">
+            <div class="video-container">
+                <img id="videoStream" src="{{ url_for('video_feed') }}" alt="Video Stream">
+            </div>
+
+            <div class="controls">
+                <button id="startBtn" class="btn btn-start" onclick="startSession()">Start Session</button>
+                <button id="stopBtn" class="btn btn-stop" onclick="stopSession()" disabled>Stop Session</button>
+            </div>
+
+            <div class="status">
+                <div class="status-item">
+                    <span class="status-label">Status:</span>
+                    <span id="statusValue" class="status-value">Idle</span>
+                </div>
+                <div class="status-item">
+                    <span class="status-label">Output File:</span>
+                    <span id="outputFile" class="status-value">-</span>
+                </div>
+                <div class="status-item">
+                    <span class="status-label">Frames Recorded:</span>
+                    <span id="framesRecorded" class="status-value">0</span>
+                </div>
+            </div>
+
+            <div class="info">
+                <h3>📋 Instructions</h3>
+                <ul>
+                    <li>Click "Start Session" to begin recording pose estimation data</li>
+                    <li>The video stream shows real-time pose landmarks overlay</li>
+                    <li>Click "Stop Session" to save the recorded data to a JSON file</li>
+                    <li>Output files are saved in the <code>output/</code> directory</li>
+                    <li>Each session creates a timestamped JSON file with all pose landmarks</li>
+                </ul>
+            </div>
+        </div>
+    </div>
+
+    <div id="notification" class="notification"></div>
+
+    <script>
+        let statusCheckInterval;
+
+        function showNotification(message, type = 'info') {
+            const notification = document.getElementById('notification');
+            notification.textContent = message;
+            notification.className = `notification ${type} show`;
+            setTimeout(() => {
+                notification.classList.remove('show');
+            }, 3000);
+        }
+
+        async function startSession() {
+            try {
+                const response = await fetch('/start_session', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    }
+                });
+
+                const data = await response.json();
+                
+                if (response.ok && data.status === 'success') {
+                    document.getElementById('startBtn').disabled = true;
+                    document.getElementById('stopBtn').disabled = false;
+                    document.getElementById('statusValue').textContent = 'Recording';
+                    document.getElementById('statusValue').classList.add('recording');
+                    document.getElementById('outputFile').textContent = data.output_file.split('/').pop();
+                    showNotification('Session started successfully!', 'success');
+                    startStatusCheck();
+                } else {
+                    showNotification(data.message || 'Failed to start session', 'error');
+                }
+            } catch (error) {
+                showNotification('Error starting session: ' + error.message, 'error');
+            }
+        }
+
+        async function stopSession() {
+            try {
+                const response = await fetch('/stop_session', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    }
+                });
+
+                const data = await response.json();
+                
+                if (response.ok && data.status === 'success') {
+                    document.getElementById('startBtn').disabled = false;
+                    document.getElementById('stopBtn').disabled = true;
+                    document.getElementById('statusValue').textContent = 'Idle';
+                    document.getElementById('statusValue').classList.remove('recording');
+                    document.getElementById('framesRecorded').textContent = data.frames_recorded || 0;
+                    if (data.output_file) {
+                        showNotification(`Session saved: ${data.output_file.split('/').pop()} (${data.frames_recorded} frames)`, 'success');
+                    } else {
+                        showNotification('Session stopped', 'info');
+                    }
+                    stopStatusCheck();
+                } else {
+                    showNotification(data.message || 'Failed to stop session', 'error');
+                }
+            } catch (error) {
+                showNotification('Error stopping session: ' + error.message, 'error');
+            }
+        }
+
+        function startStatusCheck() {
+            statusCheckInterval = setInterval(async () => {
+                try {
+                    const response = await fetch('/status');
+                    const data = await response.json();
+                    
+                    document.getElementById('framesRecorded').textContent = data.frames_recorded || 0;
+                    
+                    if (!data.is_recording && document.getElementById('statusValue').textContent === 'Recording') {
+                        document.getElementById('startBtn').disabled = false;
+                        document.getElementById('stopBtn').disabled = true;
+                        document.getElementById('statusValue').textContent = 'Idle';
+                        document.getElementById('statusValue').classList.remove('recording');
+                        stopStatusCheck();
+                    }
+                } catch (error) {
+                    console.error('Error checking status:', error);
+                }
+            }, 1000);
+        }
+
+        function stopStatusCheck() {
+            if (statusCheckInterval) {
+                clearInterval(statusCheckInterval);
+                statusCheckInterval = null;
+            }
+        }
+
+        // Initial status check
+        window.addEventListener('load', () => {
+            fetch('/status')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.is_recording) {
+                        document.getElementById('startBtn').disabled = true;
+                        document.getElementById('stopBtn').disabled = false;
+                        document.getElementById('statusValue').textContent = 'Recording';
+                        document.getElementById('statusValue').classList.add('recording');
+                        if (data.output_file) {
+                            document.getElementById('outputFile').textContent = data.output_file.split('/').pop();
+                        }
+                        startStatusCheck();
+                    }
+                    document.getElementById('framesRecorded').textContent = data.frames_recorded || 0;
+                })
+                .catch(error => console.error('Error loading status:', error));
+        });
+    </script>
+</body>
+</html>
