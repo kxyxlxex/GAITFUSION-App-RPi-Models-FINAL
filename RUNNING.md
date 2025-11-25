@@ -4,16 +4,10 @@ The Pi Fog app is a Flask web server that runs locally on your Raspberry Pi. Her
 
 ## Quick Start
 
-### Option 1: Run directly
 ```bash
 cd ~/pi-fog
+source venv/bin/activate
 python3 app.py
-```
-
-### Option 2: Use the startup script
-```bash
-cd ~/pi-fog
-./start_server.sh
 ```
 
 ## Accessing the Web Interface

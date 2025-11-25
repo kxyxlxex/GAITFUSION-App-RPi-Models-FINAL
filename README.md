@@ -49,16 +49,11 @@ To connect this project to your own GitHub repository, see [GITHUB_SETUP.md](GIT
 
 ### Running the Web Server
 
-The app runs as a local web server on your Raspberry Pi. You can start it in several ways:
+The app runs as a local web server on your Raspberry Pi. To start it:
 
-**Simple start:**
 ```bash
+source venv/bin/activate
 python3 app.py
-```
-
-**Using the startup script:**
-```bash
-./start_server.sh
 ```
 
 ### Accessing the Web Interface
@@ -123,7 +118,6 @@ pi-fog/
 │   └── index.html      # Web interface
 ├── output/             # Saved pose estimation data (created automatically)
 ├── setup.sh            # Automated setup script (minimal dependencies)
-├── start_server.sh     # Convenience startup script
 ├── pi-fog.service      # Systemd service file (for auto-start)
 ├── requirements.txt    # Python dependencies
 ├── README.md           # This file
