@@ -43,7 +43,8 @@ See [SETUP.md](SETUP.md) for detailed manual installation instructions.
 
 ### Connecting to GitHub
 
-To connect this project to your own GitHub repository, see [GITHUB_SETUP.md](GITHUB_SETUP.md) for step-by-step instructions.
+- **To connect from your computer:** See [GITHUB_SETUP.md](GITHUB_SETUP.md) for step-by-step instructions.
+- **To connect your Raspberry Pi to GitHub:** See [PI_GITHUB_SETUP.md](PI_GITHUB_SETUP.md) for detailed Pi-specific instructions.
 
 ## Usage
 
