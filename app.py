@@ -114,7 +114,12 @@ def load_model():
         return False
 
 def smooth_keypoints(keypoints, window_size=3):
-    """Apply moving average smoothing to keypoints"""
+    """Apply moving average smoothing to keypoints
+    
+    Input shape: (batch, frames, features) where features = NUM_KEYPOINTS * 2 = 8
+    Smoothing is applied along the frames dimension (axis 1).
+    """
+    # Pad along the frames dimension for edge handling
     padded = np.pad(keypoints, ((0,0), (window_size//2, window_size//2), (0,0)), mode='edge')
     smoothed = np.zeros_like(keypoints)
     for i in range(keypoints.shape[1]):
@@ -161,7 +166,8 @@ def process_pose_json_for_inference(json_path):
     keypoints = np.array(keypoints_list, dtype=np.float32)
     timestamps = np.array(timestamps)
     
-    keypoints_reshaped = keypoints.reshape(1, len(keypoints), NUM_KEYPOINTS, 2)
+    # Shape: (1, n_frames, 8) - 8 features = 4 keypoints × 2 coords
+    keypoints_reshaped = keypoints.reshape(1, len(keypoints), NUM_KEYPOINTS * 2)
     keypoints_smoothed = smooth_keypoints(keypoints_reshaped, window_size=SMOOTHING_WINDOW)
     keypoints_processed = keypoints_smoothed.reshape(len(keypoints), NUM_KEYPOINTS * 2)
     
