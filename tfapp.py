@@ -108,8 +108,29 @@ def load_model():
         return False
     
     try:
-        model = tf.keras.models.load_model(MODEL_PATH)
-        print(f"Model loaded successfully from {MODEL_PATH}")
+        # Handle batch_shape compatibility issue between TensorFlow versions
+        # Older TF versions used 'batch_shape', newer versions use 'shape'
+        import keras
+        
+        @keras.saving.register_keras_serializable(package="Custom", name="InputLayer")
+        class CustomInputLayer(keras.layers.InputLayer):
+            def __init__(self, batch_shape=None, **kwargs):
+                # Convert batch_shape to shape (remove batch dimension)
+                if batch_shape is not None:
+                    kwargs['shape'] = batch_shape[1:]
+                super().__init__(**kwargs)
+        
+        # Load model with custom objects for backward compatibility
+        custom_objects = {'InputLayer': CustomInputLayer}
+        
+        try:
+            model = tf.keras.models.load_model(MODEL_PATH, custom_objects=custom_objects, compile=False)
+            print(f"Model loaded successfully from {MODEL_PATH}")
+        except Exception as e:
+            print(f"Failed with custom InputLayer, trying compile=False only: {e}")
+            model = tf.keras.models.load_model(MODEL_PATH, compile=False)
+            print(f"Model loaded successfully from {MODEL_PATH} (compile=False)")
+        
         print(f"Model input shape: {model.input_shape}")
         print(f"Model output shape: {model.output_shape}")
         
