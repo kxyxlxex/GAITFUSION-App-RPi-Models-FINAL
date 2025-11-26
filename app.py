@@ -417,7 +417,7 @@ def process_video_for_pose(video_path):
     if not cap.isOpened():
         return None, f"Could not open video file: {video_path}"
     
-    # Get pose estimator (created on first use, model_complexity=2)
+    # Get pose estimator (created on first use, model_complexity=1)
     pose = get_pose_estimator()
     
     pose_data_list = []
@@ -440,18 +440,18 @@ def process_video_for_pose(video_path):
         # Calculate timestamp (use video time or real time)
         timestamp = start_time + (frame_idx / fps) if fps > 0 else time.time()
         
-    if results.pose_landmarks:
-        landmark_data = {
-            'timestamp': timestamp,
-            'landmarks': []
-        }
-        for landmark in results.pose_landmarks.landmark:
-            landmark_data['landmarks'].append({
-                'x': landmark.x,
-                'y': landmark.y,
-                'z': landmark.z,
-                'visibility': landmark.visibility
-            })
+        if results.pose_landmarks:
+            landmark_data = {
+                'timestamp': timestamp,
+                'landmarks': []
+            }
+            for landmark in results.pose_landmarks.landmark:
+                landmark_data['landmarks'].append({
+                    'x': landmark.x,
+                    'y': landmark.y,
+                    'z': landmark.z,
+                    'visibility': landmark.visibility
+                })
             pose_data_list.append(landmark_data)
         
         frame_idx += 1
@@ -461,6 +461,14 @@ def process_video_for_pose(video_path):
             print(f"  Processed {frame_idx}/{frame_count} frames...")
     
     cap.release()
+    
+    # Release MediaPipe to free memory (important on Pi!)
+    global pose_estimator
+    if pose_estimator is not None:
+        pose_estimator.close()
+        pose_estimator = None
+        print("  Released MediaPipe pose estimator to free memory")
+    
     print(f"✓ Extracted pose data from {len(pose_data_list)} frames")
     return pose_data_list, None
 
@@ -507,6 +515,9 @@ def generate_frames():
         if ret:
             yield (b'--frame\r\n'
                    b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+        
+        # Throttle to ~15 FPS to reduce CPU load (browser doesn't need 30+ FPS for preview)
+        time.sleep(0.066)
 
 @app.route('/')
 def index():
