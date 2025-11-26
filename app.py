@@ -50,7 +50,7 @@ WINDOW_PTS = 300
 LOWER_BODY_INDICES = [13, 14, 15, 16]
 NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
 SMOOTHING_WINDOW = 3
-PREDICTION_THRESHOLD = 0.5  # Default threshold (optimal threshold from training should be used)
+PREDICTION_THRESHOLD = 0.75  # Default threshold (optimal threshold from training should be used)
 
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
@@ -243,51 +243,87 @@ def init_camera():
         print("Initializing camera...")
         camera = Picamera2()
         
-        # Try configurations in order
+        # Print available sensor modes for debugging
+        try:
+            sensor_modes = camera.sensor_modes
+            print(f"Available sensor modes: {len(sensor_modes)}")
+            for i, mode in enumerate(sensor_modes):
+                print(f"  Mode {i}: {mode}")
+        except Exception as e:
+            print(f"Could not get sensor modes: {e}")
+        
+        # Try configurations in order - prioritize formats that work well with IMX708
         configs = []
+        
+        # First try: default video configuration (let picamera2 choose best settings)
+        configs.append(("default video config", lambda: camera.create_video_configuration()))
+        
+        # Second: try preview configuration (often more compatible)
+        configs.append(("default preview config", lambda: camera.create_preview_configuration()))
+        
+        # Third: try with explicit sizes that IMX708 supports well
         if HAS_TRANSFORM:
             configs.extend([
-                lambda: camera.create_video_configuration(
+                ("1280x720 RGB888 with transform", lambda: camera.create_video_configuration(
+                    main={"size": (1280, 720), "format": "RGB888"},
+                    transform=Transform(0)
+                )),
+                ("640x480 RGB888 with transform", lambda: camera.create_video_configuration(
                     main={"size": (640, 480), "format": "RGB888"},
                     transform=Transform(0)
-                ),
-                lambda: camera.create_video_configuration(
+                )),
+                ("640x480 XRGB8888 with transform", lambda: camera.create_video_configuration(
                     main={"size": (640, 480), "format": "XRGB8888"},
                     transform=Transform(0)
-                ),
-                lambda: camera.create_video_configuration(
+                )),
+                ("640x480 with transform", lambda: camera.create_video_configuration(
                     main={"size": (640, 480)},
                     transform=Transform(0)
-                ),
+                )),
             ])
         
         configs.extend([
-            lambda: camera.create_video_configuration(
+            ("1280x720 RGB888", lambda: camera.create_video_configuration(
+                main={"size": (1280, 720), "format": "RGB888"}
+            )),
+            ("640x480 RGB888", lambda: camera.create_video_configuration(
                 main={"size": (640, 480), "format": "RGB888"}
-            ),
-            lambda: camera.create_video_configuration(
+            )),
+            ("640x480 XRGB8888", lambda: camera.create_video_configuration(
                 main={"size": (640, 480), "format": "XRGB8888"}
-            ),
-            lambda: camera.create_video_configuration(
+            )),
+            ("640x480 default format", lambda: camera.create_video_configuration(
                 main={"size": (640, 480)}
-            ),
-            lambda: camera.create_video_configuration(),
+            )),
         ])
         
-        for i, config_func in enumerate(configs):
+        for i, (config_name, config_func) in enumerate(configs):
             try:
+                print(f"Trying config {i+1}: {config_name}...")
                 video_config = config_func()
-                if not hasattr(video_config, 'transform') and HAS_TRANSFORM:
-                    setattr(video_config, 'transform', Transform(0))
+                print(f"  Created config: {video_config}")
                 
                 camera.configure(video_config)
+                print(f"  Configured successfully")
+                
                 camera.start()
+                print(f"  Started successfully")
                 
                 # Set frame rate: 30 fps = 33333 microseconds per frame
-                camera.set_controls({"FrameDurationLimits": (33333, 33333)})
-                print(f"Camera initialized successfully (config {i+1})")
+                try:
+                    camera.set_controls({"FrameDurationLimits": (33333, 33333)})
+                except Exception as e:
+                    print(f"  Warning: Could not set frame rate: {e}")
+                
+                print(f"✓ Camera initialized successfully with config: {config_name}")
                 return True
             except Exception as e:
+                print(f"  Failed: {e}")
+                # Stop camera if it was started
+                try:
+                    camera.stop()
+                except:
+                    pass
                 continue
         
         print("All camera configurations failed")
@@ -297,6 +333,8 @@ def init_camera():
         
     except Exception as e:
         print(f"Camera initialization error: {e}")
+        import traceback
+        traceback.print_exc()
         close_camera()
         camera = None
         return False
