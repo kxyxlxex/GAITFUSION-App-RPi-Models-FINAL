@@ -294,22 +294,25 @@ def init_camera():
         # Explicitly pass transform to avoid internal attribute errors
         configs = []
         
+        # Configure for 30 fps: FrameDurationLimits in microseconds (1,000,000 / 30 = 33333)
+        fps_30_duration = (33333, 33333)  # min and max microseconds per frame
+        
         if HAS_TRANSFORM:
             # Try with explicit Transform(0) - no rotation
             configs.extend([
                 lambda: camera.create_video_configuration(
                     main={"size": (640, 480), "format": "RGB888"},
-                    controls={"FrameRate": 30},
+                    controls={"FrameDurationLimits": fps_30_duration},
                     transform=Transform(0)
                 ),
                 lambda: camera.create_video_configuration(
                     main={"size": (640, 480), "format": "XRGB8888"},
-                    controls={"FrameRate": 30},
+                    controls={"FrameDurationLimits": fps_30_duration},
                     transform=Transform(0)
                 ),
                 lambda: camera.create_video_configuration(
                     main={"size": (640, 480)},
-                    controls={"FrameRate": 30},
+                    controls={"FrameDurationLimits": fps_30_duration},
                     transform=Transform(0)
                 ),
                 lambda: camera.create_video_configuration(transform=Transform(0)),
@@ -319,15 +322,15 @@ def init_camera():
         configs.extend([
             lambda: camera.create_video_configuration(
                 main={"size": (640, 480), "format": "RGB888"},
-                controls={"FrameRate": 30}
+                controls={"FrameDurationLimits": fps_30_duration}
             ),
             lambda: camera.create_video_configuration(
                 main={"size": (640, 480), "format": "XRGB8888"},
-                controls={"FrameRate": 30}
+                controls={"FrameDurationLimits": fps_30_duration}
             ),
             lambda: camera.create_video_configuration(
                 main={"size": (640, 480)},
-                controls={"FrameRate": 30}
+                controls={"FrameDurationLimits": fps_30_duration}
             ),
             lambda: camera.create_video_configuration(),
         ])
@@ -438,7 +441,12 @@ def video_capture_worker():
     """Worker thread for continuous video capture and processing"""
     global current_frame, is_recording, pose_data, output_file
     
+    target_fps = 30
+    frame_interval = 1.0 / target_fps  # Time per frame in seconds
+    
     while True:
+        loop_start = time.time()
+        
         frame = get_frame()
         if frame is not None:
             timestamp = time.time()
@@ -451,7 +459,11 @@ def video_capture_worker():
             if is_recording and output_file and results.pose_landmarks:
                 save_pose_data(results, timestamp)
         
-        time.sleep(0.033)  # ~30 fps
+        # Calculate elapsed time and sleep only if processing was faster than frame interval
+        elapsed_time = time.time() - loop_start
+        sleep_time = max(0, frame_interval - elapsed_time)
+        if sleep_time > 0:
+            time.sleep(sleep_time)
 
 def generate_frames():
     """Generator function for video streaming"""
