@@ -469,91 +469,107 @@ def stop_session():
     """Stop the current recording session and save data"""
     global is_recording, pose_data, output_file
     
-    if not is_recording:
-        return jsonify({'status': 'error', 'message': 'No session running'}), 400
-    
-    is_recording = False
-    
-    if output_file and pose_data:
-        # First save without inference results
-        saved_file = output_file
-        session_data = {
-            'session_info': {
-                'start_time': pose_data[0]['timestamp'] if pose_data else None,
-                'end_time': pose_data[-1]['timestamp'] if pose_data else None,
-                'total_frames': len(pose_data),
-                'inference_complete': False
-            },
-            'pose_data': pose_data
-        }
+    try:
+        if not is_recording:
+            return jsonify({'status': 'error', 'message': 'No session running'}), 400
         
-        with open(saved_file, 'w') as f:
-            json.dump(session_data, f, indent=2)
+        is_recording = False
         
-        # Run inference if model is available
-        inference_results = None
-        inference_error = None
-        fog_count = 0
-        
-        if model_interpreter is not None:
-            print("Running FoG inference...")
-            predictions, error = run_inference_on_session(saved_file)
-            if error:
-                inference_error = error
-                print(f"Inference error: {error}")
-            else:
-                inference_results = predictions
-                
-                # Create a lookup dict from timestamp to prediction
-                pred_lookup = {p['timestamp']: p['prediction'] for p in predictions}
-                
-                # Add FoG field to each frame in pose_data
-                for frame in pose_data:
-                    frame_ts = frame['timestamp']
-                    # Find closest prediction by timestamp
-                    if frame_ts in pred_lookup:
-                        frame['FoG'] = pred_lookup[frame_ts]
-                    else:
-                        # Find closest timestamp match (within 0.1 second tolerance)
-                        closest_pred = None
-                        min_diff = float('inf')
-                        for pred in predictions:
-                            diff = abs(pred['timestamp'] - frame_ts)
-                            if diff < min_diff and diff < 0.1:
-                                min_diff = diff
-                                closest_pred = pred
-                        frame['FoG'] = closest_pred['prediction'] if closest_pred else None
-                    
-                    if frame.get('FoG') == 1:
-                        fog_count += 1
-                
-                # Update session info
-                session_data['session_info']['inference_complete'] = True
-                session_data['session_info']['inference_timestamp'] = time.time()
-                session_data['session_info']['fog_frames'] = fog_count
-                session_data['session_info']['fog_percentage'] = round(fog_count / len(pose_data) * 100, 2) if pose_data else 0
-                session_data['pose_data'] = pose_data
-                
-                # Re-save with FoG predictions included
-                with open(saved_file, 'w') as f:
-                    json.dump(session_data, f, indent=2)
-                
-                print(f"✓ Inference complete! FoG detected in {fog_count}/{len(pose_data)} frames ({session_data['session_info']['fog_percentage']}%)")
+        if output_file and pose_data:
+            # First save without inference results
+            saved_file = output_file
+            frames_count = len(pose_data)
+            session_data = {
+                'session_info': {
+                    'start_time': pose_data[0]['timestamp'] if pose_data else None,
+                    'end_time': pose_data[-1]['timestamp'] if pose_data else None,
+                    'total_frames': frames_count,
+                    'inference_complete': False
+                },
+                'pose_data': list(pose_data)  # Make a copy
+            }
+            
+            with open(saved_file, 'w') as f:
+                json.dump(session_data, f, indent=2)
+            
+            print(f"Session saved to {saved_file} with {frames_count} frames")
+            
+            # Run inference if model is available
+            inference_success = False
+            fog_count = 0
+            
+            if model_interpreter is not None:
+                try:
+                    print("Running FoG inference...")
+                    predictions, error = run_inference_on_session(saved_file)
+                    if error:
+                        print(f"Inference error: {error}")
+                    elif predictions:
+                        # Create a lookup dict from timestamp to prediction
+                        pred_lookup = {p['timestamp']: p['prediction'] for p in predictions}
+                        
+                        # Add FoG field to each frame in pose_data
+                        for frame in session_data['pose_data']:
+                            frame_ts = frame['timestamp']
+                            # Find closest prediction by timestamp
+                            if frame_ts in pred_lookup:
+                                frame['FoG'] = pred_lookup[frame_ts]
+                            else:
+                                # Find closest timestamp match (within 0.1 second tolerance)
+                                closest_pred = None
+                                min_diff = float('inf')
+                                for pred in predictions:
+                                    diff = abs(pred['timestamp'] - frame_ts)
+                                    if diff < min_diff and diff < 0.1:
+                                        min_diff = diff
+                                        closest_pred = pred
+                                frame['FoG'] = closest_pred['prediction'] if closest_pred else None
+                            
+                            if frame.get('FoG') == 1:
+                                fog_count += 1
+                        
+                        # Update session info
+                        session_data['session_info']['inference_complete'] = True
+                        session_data['session_info']['inference_timestamp'] = time.time()
+                        session_data['session_info']['fog_frames'] = fog_count
+                        session_data['session_info']['fog_percentage'] = round(fog_count / frames_count * 100, 2) if frames_count > 0 else 0
+                        
+                        # Re-save with FoG predictions included
+                        with open(saved_file, 'w') as f:
+                            json.dump(session_data, f, indent=2)
+                        
+                        inference_success = True
+                        print(f"✓ Inference complete! FoG detected in {fog_count}/{frames_count} frames ({session_data['session_info']['fog_percentage']}%)")
+                except Exception as e:
+                    print(f"Inference failed: {e}")
+                    import traceback
+                    traceback.print_exc()
+            
+            output_file = None
+            return jsonify({
+                'status': 'success',
+                'message': 'Session stopped and saved' + (' with FoG inference' if inference_success else ''),
+                'output_file': saved_file,
+                'frames_recorded': frames_count
+            })
         
         output_file = None
         return jsonify({
             'status': 'success',
-            'message': 'Session stopped and saved' + (' with FoG inference' if inference_results else ''),
-            'output_file': saved_file,
-            'frames_recorded': len(pose_data)
+            'message': 'Session stopped',
+            'frames_recorded': len(pose_data) if pose_data else 0
         })
     
-    output_file = None
-    return jsonify({
-        'status': 'success',
-        'message': 'Session stopped',
-        'frames_recorded': len(pose_data) if pose_data else 0
-    })
+    except Exception as e:
+        print(f"Error in stop_session: {e}")
+        import traceback
+        traceback.print_exc()
+        is_recording = False
+        output_file = None
+        return jsonify({
+            'status': 'error',
+            'message': f'Server error: {str(e)}'
+        }), 500
 
 @app.route('/status', methods=['GET'])
 def get_status():
