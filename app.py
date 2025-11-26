@@ -49,12 +49,12 @@ video_file = None
 video_writer = None
 
 def get_pose_estimator():
-    """Get or create pose estimator for post-processing (model_complexity=2 for best accuracy)"""
+    """Get or create pose estimator for post-processing (model_complexity=1 for balance of speed/accuracy)"""
     global pose_estimator
     if pose_estimator is None:
-        print("Creating MediaPipe pose estimator (model_complexity=2)...")
+        print("Creating MediaPipe pose estimator (model_complexity=1)...")
         pose_estimator = mp_pose.Pose(
-            model_complexity=2,  # FULL model for best accuracy
+            model_complexity=1,  # LITE model for faster processing
             min_detection_confidence=0.5,
             min_tracking_confidence=0.5
         )
