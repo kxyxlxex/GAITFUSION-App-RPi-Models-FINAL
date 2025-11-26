@@ -4,7 +4,7 @@ mediapipe==0.10.8
 numpy==1.24.2
 picamera2==0.3.12
 tflite-runtime==2.14.0
-tensorflow==2.15.0
+tensorflow==2.14.0
 # Note: tflite-runtime is for app.py (TFLite model)
 # tensorflow is for tfapp.py (full Keras .h5 model)
-# Install both to support either version
+# Both use version 2.14.0 to match the model format

@@ -125,6 +125,8 @@ def load_model():
         return True
     except Exception as e:
         print(f"Error loading model: {e}")
+        import traceback
+        traceback.print_exc()
         return False
 
 def reset_model():
