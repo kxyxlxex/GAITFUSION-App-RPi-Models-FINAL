@@ -42,6 +42,7 @@ is_processing = False  # Track if we're processing video/running inference
 processing_status = ""  # Current processing step for website
 frame_lock = Lock()
 camera_lock = Lock()
+video_writer_lock = Lock()  # Protect video_writer access across threads
 current_frame = None
 output_file = None
 video_file = None
@@ -590,12 +591,13 @@ def video_capture_worker():
             # Convert RGB to BGR for display and video
             frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
             
-            # Write to video if recording
-            if is_recording and video_writer is not None:
-                try:
-                    video_writer.write(frame_bgr)
-                except Exception as e:
-                    print(f"Error writing video frame: {e}")
+            # Write to video if recording (with lock to prevent race condition on release)
+            with video_writer_lock:
+                if is_recording and video_writer is not None:
+                    try:
+                        video_writer.write(frame_bgr)
+                    except Exception as e:
+                        print(f"Error writing video frame: {e}")
             
             with frame_lock:
                 current_frame = frame_bgr
@@ -695,17 +697,20 @@ def stop_session():
         is_processing = True
         processing_status = "Stopping video recording..."
         
-        # Stop video recording
+        # Stop video recording (use lock to prevent race condition with worker thread)
         global video_writer
-        if video_writer is not None:
-            try:
-                print("Stopping video recording...")
-                video_writer.release()
-                video_writer = None
-                print(f"✓ Video saved: {video_file}")
-            except Exception as e:
-                print(f"Error stopping video recording: {e}")
-                video_writer = None
+        # Wait a moment for worker thread to finish any in-progress frame write
+        time.sleep(0.1)
+        with video_writer_lock:
+            if video_writer is not None:
+                try:
+                    print("Stopping video recording...")
+                    video_writer.release()
+                    video_writer = None
+                    print(f"✓ Video saved: {video_file}")
+                except Exception as e:
+                    print(f"Error stopping video recording: {e}")
+                    video_writer = None
         
         if not video_file or not os.path.exists(video_file):
             is_processing = False
@@ -850,12 +855,13 @@ def stop_session():
         processing_status = f"Error: {str(e)}"
         output_file = None
         video_file = None
-        # Clean up video writer
-        if video_writer is not None:
-            try:
-                video_writer.release()
-            except:
-                pass
+        # Clean up video writer (with lock to prevent race condition)
+        with video_writer_lock:
+            if video_writer is not None:
+                try:
+                    video_writer.release()
+                except:
+                    pass
         return jsonify({
             'status': 'error',
             'message': f'Server error: {str(e)}'
