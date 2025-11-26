@@ -130,21 +130,13 @@ def load_model():
         return False
 
 def reset_model():
-    """Reset/reload the model to clear any stateful variables"""
+    """Reset/reload the model to clear any stateful variables (required for LSTM/GRU models)"""
     global model_interpreter, model_input_details, model_output_details
-    if model_interpreter is not None:
-        try:
-            # Try to reset variables if the method exists
-            if hasattr(model_interpreter, 'reset_all_variables'):
-                model_interpreter.reset_all_variables()
-            else:
-                # Reload the model to clear state
-                model_interpreter.allocate_tensors()
-        except Exception as e:
-            print(f"Warning: Could not reset model state: {e}")
-            # Force reload the model
-            return load_model()
-    return True
+    
+    # Always fully reload the model to ensure clean state for stateful models
+    # allocate_tensors() alone doesn't properly reset LSTM/GRU state variables
+    print("Reloading model to reset state...")
+    return load_model()
 
 def smooth_keypoints(keypoints, window_size=3):
     """Apply moving average smoothing to keypoints
