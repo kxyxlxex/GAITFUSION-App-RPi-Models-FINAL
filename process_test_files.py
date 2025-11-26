@@ -31,6 +31,29 @@ NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
 SMOOTHING_WINDOW = 3
 THRESHOLD = 0.75
 
+# Coordinate conversion: MediaPipe (normalized 0-1) -> ViTPose (pixel coordinates)
+# ViTPose format: (x, y) - verified from videomodel.cpp line 172: x, y = keypoints[idx][0], keypoints[idx][1]
+# MediaPipe processes frames at camera resolution (640x480), outputs normalized (0-1)
+# ViTPose training data dimensions: 1280x720
+# Conversion: normalized -> camera pixels (640x480) -> ViTPose pixels (1280x720)
+CAMERA_WIDTH = 640
+CAMERA_HEIGHT = 480
+VITPOSE_WIDTH = 1280
+VITPOSE_HEIGHT = 720
+
+def mp_to_vitpose(x_norm, y_norm, camera_w=CAMERA_WIDTH, camera_h=CAMERA_HEIGHT, 
+                  target_w=VITPOSE_WIDTH, target_h=VITPOSE_HEIGHT):
+    """Convert MediaPipe normalized coords to ViTPose pixel coords (x, y format)
+    MediaPipe coords are normalized relative to camera resolution, scale to ViTPose resolution
+    """
+    # First convert normalized to camera pixels, then scale to target resolution
+    x_camera = x_norm * camera_w
+    y_camera = y_norm * camera_h
+    # Scale from camera resolution to ViTPose resolution
+    x_vitpose = x_camera * (target_w / camera_w)
+    y_vitpose = y_camera * (target_h / camera_h)
+    return x_vitpose, y_vitpose
+
 def load_model():
     """Load TensorFlow Lite model"""
     if not os.path.exists(MODEL_PATH):
@@ -88,11 +111,13 @@ def process_pose_json_for_inference(json_path):
             continue
         
         # Extract x, y coordinates for indices 13, 14, 15, 16
+        # Convert MediaPipe normalized (0-1) to ViTPose pixel coordinates
         frame_kp = []
         for idx in LOWER_BODY_INDICES:
             if idx < len(landmarks):
                 landmark = landmarks[idx]
-                frame_kp.extend([landmark['x'], landmark['y']])
+                x, y = mp_to_vitpose(landmark['x'], landmark['y'])
+                frame_kp.extend([x, y])
             else:
                 frame_kp.extend([0.0, 0.0])
         
