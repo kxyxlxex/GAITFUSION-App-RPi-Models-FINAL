@@ -16,6 +16,19 @@ try:
 except ImportError:
     HAS_TRANSFORM = False
 
+# Try to import TensorFlow Lite
+try:
+    import tflite_runtime.interpreter as tflite
+    TFLITE_AVAILABLE = True
+except ImportError:
+    try:
+        import tensorflow as tf
+        TFLITE_AVAILABLE = True
+        tflite = tf.lite
+    except ImportError:
+        TFLITE_AVAILABLE = False
+        print("Warning: TensorFlow Lite not available. Model inference will be disabled.")
+
 app = Flask(__name__)
 
 # MediaPipe setup
@@ -35,6 +48,18 @@ current_frame = None
 pose_data = []
 output_file = None
 
+# Model configuration (matching videomodel.cpp)
+MODEL_PATH = 'fog_video_model.tflite'
+WINDOW_PTS = 300  # 10 seconds at 30Hz
+LOWER_BODY_INDICES = [13, 14, 15, 16]  # left_knee, right_knee, left_ankle, right_ankle
+NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
+SMOOTHING_WINDOW = 3
+
+# Model inference
+model_interpreter = None
+model_input_details = None
+model_output_details = None
+
 # Output directory
 OUTPUT_DIR = 'output'
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -52,6 +77,183 @@ def close_camera():
         except:
             pass
         camera = None
+
+def load_model():
+    """Load TensorFlow Lite model"""
+    global model_interpreter, model_input_details, model_output_details
+    if not TFLITE_AVAILABLE:
+        print("TensorFlow Lite not available - model inference disabled")
+        return False
+    
+    if not os.path.exists(MODEL_PATH):
+        print(f"Model file not found: {MODEL_PATH}")
+        return False
+    
+    try:
+        if hasattr(tflite, 'Interpreter'):
+            # tflite_runtime
+            model_interpreter = tflite.Interpreter(model_path=MODEL_PATH)
+        else:
+            # tensorflow.lite
+            model_interpreter = tflite.Interpreter(MODEL_PATH)
+        
+        model_interpreter.allocate_tensors()
+        model_input_details = model_interpreter.get_input_details()
+        model_output_details = model_interpreter.get_output_details()
+        
+        # Verify input shape
+        expected_shape = model_input_details[0]['shape']
+        print(f"Model loaded successfully. Expected input shape: {expected_shape}")
+        return True
+    except Exception as e:
+        print(f"Error loading model: {e}")
+        return False
+
+def smooth_keypoints(keypoints, window_size=3):
+    """Apply moving average smoothing to keypoints"""
+    padded = np.pad(keypoints, ((0,0), (window_size//2, window_size//2), (0,0)), mode='edge')
+    smoothed = np.zeros_like(keypoints)
+    for i in range(keypoints.shape[1]):
+        smoothed[:, i, :] = np.mean(padded[:, i:i+window_size, :], axis=1)
+    return smoothed
+
+def calculate_motion_features(keypoints):
+    """Calculate frame-to-frame motion differences"""
+    differences = keypoints[:, 1:, :] - keypoints[:, :-1, :]
+    first_frame = np.zeros_like(keypoints[:, 0:1, :])
+    return np.concatenate([first_frame, differences], axis=1)
+
+def process_pose_json_for_inference(json_path):
+    """Load and process pose JSON file for model inference"""
+    with open(json_path, 'r') as f:
+        data = json.load(f)
+    
+    pose_data_list = data.get('pose_data', [])
+    if not pose_data_list:
+        return None, None
+    
+    # Extract keypoints 13, 14, 15, 16 (left_knee, right_knee, left_ankle, right_ankle)
+    keypoints_list = []
+    timestamps = []
+    
+    for frame_data in pose_data_list:
+        landmarks = frame_data.get('landmarks', [])
+        if len(landmarks) < 17:  # Need at least index 16
+            continue
+        
+        # Extract x, y coordinates for indices 13, 14, 15, 16
+        frame_kp = []
+        for idx in LOWER_BODY_INDICES:
+            if idx < len(landmarks):
+                landmark = landmarks[idx]
+                frame_kp.extend([landmark['x'], landmark['y']])
+            else:
+                frame_kp.extend([0.0, 0.0])
+        
+        keypoints_list.append(frame_kp)
+        timestamps.append(frame_data.get('timestamp', 0))
+    
+    if len(keypoints_list) < WINDOW_PTS:
+        return None, None
+    
+    # Convert to numpy array: (frames, 8) where 8 = 4 keypoints * 2 coordinates
+    keypoints = np.array(keypoints_list, dtype=np.float32)
+    timestamps = np.array(timestamps)
+    
+    # Apply smoothing
+    keypoints_reshaped = keypoints.reshape(1, len(keypoints), NUM_KEYPOINTS, 2)
+    keypoints_smoothed = smooth_keypoints(keypoints_reshaped, window_size=SMOOTHING_WINDOW)
+    keypoints_processed = keypoints_smoothed.reshape(len(keypoints), NUM_KEYPOINTS * 2)
+    
+    # Calculate motion features
+    keypoints_motion = calculate_motion_features(keypoints_processed.reshape(1, len(keypoints_processed), NUM_KEYPOINTS * 2))
+    keypoints_motion = keypoints_motion.reshape(len(keypoints_processed), NUM_KEYPOINTS * 2)
+    
+    return keypoints_motion, timestamps
+
+def run_inference_on_session(json_path):
+    """Run model inference on a recorded session JSON file"""
+    global model_interpreter
+    
+    if model_interpreter is None:
+        return None, "Model not loaded"
+    
+    # Process the JSON file
+    keypoints, timestamps = process_pose_json_for_inference(json_path)
+    if keypoints is None:
+        return None, "Insufficient data or processing error"
+    
+    # Create sliding windows of WINDOW_PTS frames (no overlap, matching training code)
+    predictions = []
+    
+    n_frames = len(keypoints)
+    if n_frames < WINDOW_PTS:
+        return None, f"Insufficient frames: {n_frames} < {WINDOW_PTS} required"
+    
+    # Calculate number of windows (no overlap, matching videomodel.cpp)
+    n_windows = (n_frames - WINDOW_PTS) // WINDOW_PTS + 1
+    
+    for w in range(n_windows):
+        start_idx = w * WINDOW_PTS
+        end_idx = (w + 1) * WINDOW_PTS
+        
+        if end_idx > n_frames:
+            # Last window - take from the end
+            start_idx = n_frames - WINDOW_PTS
+            end_idx = n_frames
+        
+        if start_idx < 0:
+            break
+        
+        window_data = keypoints[start_idx:end_idx]
+        
+        # Ensure correct shape: (1, 300, 8)
+        window_input = window_data.reshape(1, WINDOW_PTS, NUM_KEYPOINTS * 2).astype(np.float32)
+        
+        # Run inference
+        try:
+            model_interpreter.set_tensor(model_input_details[0]['index'], window_input)
+            model_interpreter.invoke()
+            prediction = model_interpreter.get_tensor(model_output_details[0]['index'])
+            
+            # Model output shape: (batch, timesteps, 1) or (batch, 1)
+            if len(prediction.shape) == 3:
+                # (batch, timesteps, 1) - take first batch, all timesteps
+                pred_values = prediction[0, :, 0]
+            elif len(prediction.shape) == 2:
+                if prediction.shape[1] == 1:
+                    # (batch, 1) - single prediction for the window
+                    pred_value = prediction[0, 0]
+                    pred_values = np.full(WINDOW_PTS, pred_value)
+                else:
+                    # (batch, timesteps) - take first batch
+                    pred_values = prediction[0, :]
+            else:
+                # Single value
+                pred_values = np.full(WINDOW_PTS, float(prediction))
+            
+            # Store prediction for each frame in the window
+            window_timestamps = timestamps[start_idx:end_idx]
+            for i, ts in enumerate(window_timestamps):
+                prob = float(pred_values[i])
+                # Use threshold of 0.75 (optimal from training)
+                pred_binary = 1 if prob > 0.75 else 0
+                
+                predictions.append({
+                    'timestamp': float(ts),
+                    'probability': prob,
+                    'prediction': pred_binary
+                })
+        except Exception as e:
+            print(f"Error during inference: {e}")
+            import traceback
+            traceback.print_exc()
+            continue
+    
+    # Sort by timestamp
+    predictions.sort(key=lambda x: x['timestamp'])
+    
+    return predictions, None
 
 def init_camera():
     """Initialize Raspberry Pi Camera Module"""
@@ -181,8 +383,8 @@ def process_frame(frame):
             annotated_frame,
             results.pose_landmarks,
             mp_pose.POSE_CONNECTIONS,
-            mp_drawing.DrawingSpec(color=(0, 255, 0), thickness=2, circle_radius=2),
-            mp_drawing.DrawingSpec(color=(0, 0, 255), thickness=2)
+            mp_drawing.DrawingSpec(color=(255, 255, 255), thickness=2, circle_radius=2),
+            mp_drawing.DrawingSpec(color=(0, 0, 0), thickness=2)
         )
     
     # Convert back to BGR for OpenCV display
@@ -301,12 +503,26 @@ def stop_session():
             }, f, indent=2)
         
         saved_file = output_file
+        
+        # Automatically run inference on the saved session
+        inference_results = None
+        inference_error = None
+        if model_interpreter is not None:
+            predictions, error = run_inference_on_session(saved_file)
+            if error:
+                inference_error = error
+            else:
+                inference_results = predictions
+        
         output_file = None
         return jsonify({
             'status': 'success',
             'message': 'Session stopped and saved',
             'output_file': saved_file,
-            'frames_recorded': len(pose_data)
+            'frames_recorded': len(pose_data),
+            'inference_complete': inference_results is not None,
+            'inference_error': inference_error,
+            'predictions_count': len(inference_results) if inference_results else 0
         })
     
     output_file = None
@@ -319,7 +535,7 @@ def stop_session():
 @app.route('/status', methods=['GET'])
 def get_status():
     """Get current session status"""
-    global is_recording, output_file, camera, current_frame
+    global is_recording, output_file, camera, current_frame, model_interpreter
     # Check if camera is working by checking if we're receiving frames
     camera_initialized = camera is not None
     camera_working = camera_initialized and current_frame is not None
@@ -329,10 +545,100 @@ def get_status():
         'output_file': output_file,
         'frames_recorded': len(pose_data) if pose_data else 0,
         'camera_initialized': camera_initialized,
-        'camera_working': camera_working
+        'camera_working': camera_working,
+        'model_loaded': model_interpreter is not None
+    })
+
+@app.route('/run_inference', methods=['POST'])
+def run_inference():
+    """Run model inference on a specific session file"""
+    data = request.get_json()
+    json_path = data.get('json_path') if data else None
+    
+    if not json_path:
+        # Try to get from query parameter
+        json_path = request.args.get('json_path')
+    
+    if not json_path:
+        return jsonify({'status': 'error', 'message': 'No json_path provided'}), 400
+    
+    if not os.path.exists(json_path):
+        return jsonify({'status': 'error', 'message': f'File not found: {json_path}'}), 404
+    
+    predictions, error = run_inference_on_session(json_path)
+    
+    if error:
+        return jsonify({
+            'status': 'error',
+            'message': error
+        }), 500
+    
+    return jsonify({
+        'status': 'success',
+        'predictions': predictions,
+        'count': len(predictions) if predictions else 0
+    })
+
+@app.route('/get_predictions', methods=['GET'])
+def get_predictions():
+    """Get predictions for a session file"""
+    json_path = request.args.get('json_path')
+    
+    if not json_path:
+        return jsonify({'status': 'error', 'message': 'No json_path provided'}), 400
+    
+    if not os.path.exists(json_path):
+        return jsonify({'status': 'error', 'message': f'File not found: {json_path}'}), 404
+    
+    predictions, error = run_inference_on_session(json_path)
+    
+    if error:
+        return jsonify({
+            'status': 'error',
+            'message': error
+        }), 500
+    
+    return jsonify({
+        'status': 'success',
+        'predictions': predictions,
+        'count': len(predictions) if predictions else 0
+    })
+
+@app.route('/list_sessions', methods=['GET'])
+def list_sessions():
+    """List all recorded sessions"""
+    sessions = []
+    if os.path.exists(OUTPUT_DIR):
+        for filename in sorted(os.listdir(OUTPUT_DIR)):
+            if filename.endswith('.json'):
+                filepath = os.path.join(OUTPUT_DIR, filename)
+                try:
+                    with open(filepath, 'r') as f:
+                        data = json.load(f)
+                        session_info = data.get('session_info', {})
+                        sessions.append({
+                            'filename': filename,
+                            'filepath': filepath,
+                            'start_time': session_info.get('start_time'),
+                            'end_time': session_info.get('end_time'),
+                            'total_frames': session_info.get('total_frames', 0)
+                        })
+                except:
+                    pass
+    
+    return jsonify({
+        'status': 'success',
+        'sessions': sessions
     })
 
 if __name__ == '__main__':
+    # Load model first
+    print("Loading model...")
+    if load_model():
+        print("✓ Model loaded successfully")
+    else:
+        print("⚠ Model not loaded - inference will be disabled")
+    
     print("Initializing camera...")
     if init_camera():
         print("✓ Camera initialized successfully")

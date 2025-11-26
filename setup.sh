@@ -26,7 +26,8 @@ echo "Step 2: Installing system dependencies..."
 echo "  - python3-pip and python3-venv"
 sudo apt-get install -y python3-pip python3-venv
 echo "  - libcamera (system-level dependency required for picamera2)"
-sudo apt-get install -y python3-libcamera python3-kms++
+echo "  - python3-dev and libcap-dev (build dependencies for compatibility)"
+sudo apt-get install -y python3-libcamera python3-kms++ python3-dev libcap-dev
 
 # Check if picamera2 is available via apt (recommended on newer Raspberry Pi OS)
 if apt-cache show python3-picamera2 &>/dev/null; then
