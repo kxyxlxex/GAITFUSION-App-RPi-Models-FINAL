@@ -32,7 +32,7 @@ app = Flask(__name__)
 mp_pose = mp.solutions.pose
 mp_drawing = mp.solutions.drawing_utils
 pose = mp_pose.Pose(
-    model_complexity=2,
+    model_complexity=1,
     min_detection_confidence=0.1,
     min_tracking_confidence=0.1
 )
