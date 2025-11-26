@@ -358,7 +358,7 @@ def init_camera():
                 
                 # Set frame rate: 30 fps = 33333 microseconds per frame
                 try:
-                camera.set_controls({"FrameDurationLimits": (33333, 33333)})
+                    camera.set_controls({"FrameDurationLimits": (33333, 33333)})
                 except Exception as e:
                     print(f"  Warning: Could not set frame rate: {e}")
                 
@@ -688,10 +688,10 @@ def stop_session():
     global is_recording, is_processing, processing_status, output_file, video_file, camera
     
     try:
-    if not is_recording:
-        return jsonify({'status': 'error', 'message': 'No session running'}), 400
-    
-    is_recording = False
+        if not is_recording:
+            return jsonify({'status': 'error', 'message': 'No session running'}), 400
+        
+        is_recording = False
         is_processing = True
         processing_status = "Stopping video recording..."
         
@@ -771,8 +771,8 @@ def stop_session():
             try:
                 processing_status = "Running FoG model inference..."
                 print("Running FoG inference...")
-            predictions, error = run_inference_on_session(saved_file)
-            if error:
+                predictions, error = run_inference_on_session(saved_file)
+                if error:
                     print(f"Inference error: {error}")
                 elif predictions:
                     # Create a lookup dict from timestamp to prediction
@@ -784,7 +784,7 @@ def stop_session():
                         # Find closest prediction by timestamp
                         if frame_ts in pred_lookup:
                             frame['FoG'] = pred_lookup[frame_ts]
-            else:
+                        else:
                             # Find closest timestamp match (within 0.1 second tolerance)
                             closest_pred = None
                             min_diff = float('inf')
@@ -848,17 +848,15 @@ def stop_session():
         is_recording = False
         is_processing = False
         processing_status = f"Error: {str(e)}"
-    output_file = None
+        output_file = None
         video_file = None
         # Clean up video writer
-        global video_writer
         if video_writer is not None:
             try:
                 video_writer.release()
             except:
                 pass
-            video_writer = None
-    return jsonify({
+        return jsonify({
             'status': 'error',
             'message': f'Server error: {str(e)}'
         }), 500
