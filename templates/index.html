@@ -144,6 +144,12 @@
             animation: pulse 2s infinite;
         }
 
+        .status-value.processing {
+            color: #333;
+            animation: pulse 1s infinite;
+            font-style: italic;
+        }
+
         .status-value.camera-working {
             color: #000;
         }
@@ -155,6 +161,11 @@
         @keyframes pulse {
             0%, 100% { opacity: 1; }
             50% { opacity: 0.5; }
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
         }
 
         .info {
@@ -236,13 +247,13 @@
                     <span class="status-label">Session Status:</span>
                     <span id="statusValue" class="status-value">Idle</span>
                 </div>
+                <div class="status-item" id="processingRow" style="display: none;">
+                    <span class="status-label">🔄 Processing:</span>
+                    <span id="processingStatus" class="status-value processing">...</span>
+                </div>
                 <div class="status-item">
                     <span class="status-label">Output File:</span>
                     <span id="outputFile" class="status-value">-</span>
-                </div>
-                <div class="status-item">
-                    <span class="status-label">Frames Recorded:</span>
-                    <span id="framesRecorded" class="status-value">0</span>
                 </div>
                 <div class="status-item">
                     <span class="status-label">Model Status:</span>
@@ -270,11 +281,11 @@
             <div class="info">
                 <h3>📋 Instructions</h3>
                 <ul>
-                    <li>Click "Start Session" to begin recording pose estimation data</li>
-                    <li>The video stream shows real-time pose landmarks overlay</li>
-                    <li>Click "Stop Session" to save the recorded data to a JSON file</li>
-                    <li>Output files are saved in the <code>output/</code> directory</li>
-                    <li>Each session creates a timestamped JSON file with all pose landmarks</li>
+                    <li>Click "Start Session" to begin recording video</li>
+                    <li>The video stream shows a live preview (pose estimation runs AFTER recording)</li>
+                    <li>Click "Stop Session" when done - processing will begin automatically</li>
+                    <li><strong>After recording:</strong> MediaPipe extracts poses → FoG model runs inference → Annotated video created</li>
+                    <li>Output files saved in <code>output/</code>: JSON (pose + FoG data) + MP4 (annotated video)</li>
                 </ul>
             </div>
         </div>
@@ -323,6 +334,20 @@
 
         async function stopSession() {
             try {
+                // Disable both buttons during processing
+                document.getElementById('startBtn').disabled = true;
+                document.getElementById('stopBtn').disabled = true;
+                document.getElementById('statusValue').textContent = 'Processing...';
+                document.getElementById('statusValue').classList.remove('recording');
+                document.getElementById('statusValue').classList.add('processing');
+                
+                // Show processing row
+                document.getElementById('processingRow').style.display = 'flex';
+                document.getElementById('processingStatus').textContent = 'Stopping recording...';
+                
+                // Start polling for processing status
+                startProcessingCheck();
+                
                 const response = await fetch('/stop_session', {
                     method: 'POST',
                     headers: {
@@ -332,39 +357,64 @@
 
                 const data = await response.json();
                 
+                // Stop polling
+                stopProcessingCheck();
+                
+                // Hide processing row
+                document.getElementById('processingRow').style.display = 'none';
+                document.getElementById('statusValue').classList.remove('processing');
+                
                 if (response.ok && data.status === 'success') {
                     document.getElementById('startBtn').disabled = false;
                     document.getElementById('stopBtn').disabled = true;
                     document.getElementById('statusValue').textContent = 'Idle';
-                    document.getElementById('statusValue').classList.remove('recording');
-                    document.getElementById('framesRecorded').textContent = data.frames_recorded || 0;
                     
                     if (data.output_file) {
-                        const message = data.inference_complete 
-                            ? `Session saved: ${data.output_file.split('/').pop()} (${data.frames_recorded} frames, ${data.predictions_count} predictions)`
-                            : `Session saved: ${data.output_file.split('/').pop()} (${data.frames_recorded} frames)`;
+                        document.getElementById('outputFile').textContent = data.output_file.split('/').pop();
+                        const message = `Session saved: ${data.output_file.split('/').pop()} (${data.frames_recorded} frames)`;
                         showNotification(message, 'success');
-                        
-                        // If inference was run, display timeline
-                        if (data.inference_complete && data.predictions_count > 0) {
-                            // Fetch predictions and display timeline
-                            const predResponse = await fetch(`/get_predictions?json_path=${encodeURIComponent(data.output_file)}`);
-                            const predData = await predResponse.json();
-                            if (predData.status === 'success' && predData.predictions) {
-                                displayTimeline(predData.predictions, data.output_file);
-                            }
-                        } else if (data.inference_error) {
-                            showNotification(`Inference error: ${data.inference_error}`, 'error');
-                        }
                     } else {
                         showNotification('Session stopped', 'info');
                     }
                     stopStatusCheck();
                 } else {
+                    document.getElementById('startBtn').disabled = false;
+                    document.getElementById('stopBtn').disabled = true;
+                    document.getElementById('statusValue').textContent = 'Error';
                     showNotification(data.message || 'Failed to stop session', 'error');
                 }
             } catch (error) {
+                stopProcessingCheck();
+                document.getElementById('processingRow').style.display = 'none';
+                document.getElementById('statusValue').classList.remove('processing');
+                document.getElementById('startBtn').disabled = false;
+                document.getElementById('stopBtn').disabled = true;
+                document.getElementById('statusValue').textContent = 'Error';
                 showNotification('Error stopping session: ' + error.message, 'error');
+            }
+        }
+        
+        let processingCheckInterval;
+        
+        function startProcessingCheck() {
+            processingCheckInterval = setInterval(async () => {
+                try {
+                    const response = await fetch('/status');
+                    const data = await response.json();
+                    
+                    if (data.is_processing && data.processing_status) {
+                        document.getElementById('processingStatus').textContent = data.processing_status;
+                    }
+                } catch (error) {
+                    console.error('Error checking processing status:', error);
+                }
+            }, 500); // Check every 500ms for responsive updates
+        }
+        
+        function stopProcessingCheck() {
+            if (processingCheckInterval) {
+                clearInterval(processingCheckInterval);
+                processingCheckInterval = null;
             }
         }
 
@@ -470,10 +520,17 @@
                     const response = await fetch('/status');
                     const data = await response.json();
                     
-                    document.getElementById('framesRecorded').textContent = data.frames_recorded || 0;
                     updateCameraStatus(data);
                     
-                    if (!data.is_recording && document.getElementById('statusValue').textContent === 'Recording') {
+                    // Handle processing status
+                    if (data.is_processing) {
+                        document.getElementById('processingRow').style.display = 'flex';
+                        document.getElementById('processingStatus').textContent = data.processing_status || 'Processing...';
+                    } else {
+                        document.getElementById('processingRow').style.display = 'none';
+                    }
+                    
+                    if (!data.is_recording && !data.is_processing && document.getElementById('statusValue').textContent === 'Recording') {
                         document.getElementById('startBtn').disabled = false;
                         document.getElementById('stopBtn').disabled = true;
                         document.getElementById('statusValue').textContent = 'Idle';
@@ -533,8 +590,15 @@
                             document.getElementById('outputFile').textContent = data.output_file.split('/').pop();
                         }
                         startStatusCheck();
+                    } else if (data.is_processing) {
+                        document.getElementById('startBtn').disabled = true;
+                        document.getElementById('stopBtn').disabled = true;
+                        document.getElementById('statusValue').textContent = 'Processing...';
+                        document.getElementById('statusValue').classList.add('processing');
+                        document.getElementById('processingRow').style.display = 'flex';
+                        document.getElementById('processingStatus').textContent = data.processing_status || 'Processing...';
+                        startStatusCheck();
                     }
-                    document.getElementById('framesRecorded').textContent = data.frames_recorded || 0;
                 })
                 .catch(error => {
                     console.error('Error loading status:', error);
@@ -542,13 +606,21 @@
                     document.getElementById('cameraStatus').className = 'status-value camera-error';
                 });
             
-            // Check camera status periodically
+            // Check camera and processing status periodically
             setInterval(() => {
                 fetch('/status')
                     .then(response => response.json())
-                    .then(data => updateCameraStatus(data))
+                    .then(data => {
+                        updateCameraStatus(data);
+                        
+                        // Update processing status if active
+                        if (data.is_processing) {
+                            document.getElementById('processingRow').style.display = 'flex';
+                            document.getElementById('processingStatus').textContent = data.processing_status || 'Processing...';
+                        }
+                    })
                     .catch(error => console.error('Error checking camera status:', error));
-            }, 3000); // Check every 3 seconds
+            }, 1000); // Check every 1 second for more responsive updates
         });
     </script>
 </body>

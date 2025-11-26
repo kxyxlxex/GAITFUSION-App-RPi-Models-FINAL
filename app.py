@@ -31,20 +31,33 @@ app = Flask(__name__)
 
 mp_pose = mp.solutions.pose
 mp_drawing = mp.solutions.drawing_utils
-pose = mp_pose.Pose(
-    model_complexity=1,
-    min_detection_confidence=0.1,
-    min_tracking_confidence=0.1
-)
+
+# Pose estimator is created ONLY when needed for post-processing
+# This ensures MediaPipe doesn't run during recording
+pose_estimator = None
 
 camera = None
 is_recording = False
+is_processing = False  # Track if we're processing video/running inference
+processing_status = ""  # Current processing step for website
 frame_lock = Lock()
 camera_lock = Lock()
 current_frame = None
 output_file = None
 video_file = None
 video_writer = None
+
+def get_pose_estimator():
+    """Get or create pose estimator for post-processing (model_complexity=2 for best accuracy)"""
+    global pose_estimator
+    if pose_estimator is None:
+        print("Creating MediaPipe pose estimator (model_complexity=2)...")
+        pose_estimator = mp_pose.Pose(
+            model_complexity=2,  # FULL model for best accuracy
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5
+        )
+    return pose_estimator
 
 MODEL_PATH = 'fog_video_model.tflite'
 WINDOW_PTS = 300
@@ -114,6 +127,23 @@ def load_model():
         print(f"Error loading model: {e}")
         return False
 
+def reset_model():
+    """Reset/reload the model to clear any stateful variables"""
+    global model_interpreter, model_input_details, model_output_details
+    if model_interpreter is not None:
+        try:
+            # Try to reset variables if the method exists
+            if hasattr(model_interpreter, 'reset_all_variables'):
+                model_interpreter.reset_all_variables()
+            else:
+                # Reload the model to clear state
+                model_interpreter.allocate_tensors()
+        except Exception as e:
+            print(f"Warning: Could not reset model state: {e}")
+            # Force reload the model
+            return load_model()
+    return True
+
 def smooth_keypoints(keypoints, window_size=3):
     """Apply moving average smoothing to keypoints
     
@@ -179,10 +209,13 @@ def process_pose_json_for_inference(json_path):
 
 def run_inference_on_session(json_path):
     """Run model inference on a recorded session JSON file"""
-    global model_interpreter
+    global model_interpreter, processing_status
     
     if model_interpreter is None:
         return None, "Model not loaded"
+    
+    # Reset model state before inference (important for stateful models like LSTMs)
+    reset_model()
     
     # Process the JSON file
     keypoints, timestamps = process_pose_json_for_inference(json_path)
@@ -195,6 +228,7 @@ def run_inference_on_session(json_path):
         return None, f"Insufficient frames: {n_frames} < {WINDOW_PTS} required"
     
     n_windows = (n_frames - WINDOW_PTS) // WINDOW_PTS + 1
+    processing_status = f"Running FoG inference (0/{n_windows} windows)..."
     
     for w in range(n_windows):
         start_idx = w * WINDOW_PTS
@@ -232,8 +266,14 @@ def run_inference_on_session(json_path):
                     'probability': prob,
                     'prediction': 1 if prob > PREDICTION_THRESHOLD else 0
                 })
+            
+            # Update processing status
+            processing_status = f"Running FoG inference ({w+1}/{n_windows} windows)..."
+            
         except Exception as e:
-            print(f"Error during inference: {e}")
+            print(f"Error during inference on window {w}: {e}")
+            # Try resetting the model and continue
+            reset_model()
             continue
     
     predictions.sort(key=lambda x: x['timestamp'])
@@ -318,7 +358,7 @@ def init_camera():
                 
                 # Set frame rate: 30 fps = 33333 microseconds per frame
                 try:
-                    camera.set_controls({"FrameDurationLimits": (33333, 33333)})
+                camera.set_controls({"FrameDurationLimits": (33333, 33333)})
                 except Exception as e:
                     print(f"  Warning: Could not set frame rate: {e}")
                 
@@ -365,11 +405,18 @@ def get_frame():
         return None
 
 def process_video_for_pose(video_path):
-    """Process video file to extract pose landmarks"""
+    """Process video file to extract pose landmarks (MediaPipe runs HERE, after recording)"""
+    global processing_status
+    
     print(f"Processing video for pose extraction: {video_path}")
+    processing_status = "Extracting pose landmarks from video..."
+    
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return None, f"Could not open video file: {video_path}"
+    
+    # Get pose estimator (created on first use, model_complexity=2)
+    pose = get_pose_estimator()
     
     pose_data_list = []
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -385,37 +432,86 @@ def process_video_for_pose(video_path):
         # Convert BGR to RGB for MediaPipe
         frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         
-        # Process with MediaPipe
+        # Process with MediaPipe (THIS is when MediaPipe runs - AFTER recording!)
         results = pose.process(frame_rgb)
         
         # Calculate timestamp (use video time or real time)
         timestamp = start_time + (frame_idx / fps) if fps > 0 else time.time()
         
-        if results.pose_landmarks:
-            landmark_data = {
-                'timestamp': timestamp,
-                'landmarks': []
-            }
-            for landmark in results.pose_landmarks.landmark:
-                landmark_data['landmarks'].append({
-                    'x': landmark.x,
-                    'y': landmark.y,
-                    'z': landmark.z,
-                    'visibility': landmark.visibility
-                })
+    if results.pose_landmarks:
+        landmark_data = {
+            'timestamp': timestamp,
+            'landmarks': []
+        }
+        for landmark in results.pose_landmarks.landmark:
+            landmark_data['landmarks'].append({
+                'x': landmark.x,
+                'y': landmark.y,
+                'z': landmark.z,
+                'visibility': landmark.visibility
+            })
             pose_data_list.append(landmark_data)
         
         frame_idx += 1
         if frame_idx % 30 == 0:
+            progress = (frame_idx / frame_count * 100) if frame_count > 0 else 0
+            processing_status = f"Extracting poses: {frame_idx}/{frame_count} ({progress:.0f}%)"
             print(f"  Processed {frame_idx}/{frame_count} frames...")
     
     cap.release()
     print(f"✓ Extracted pose data from {len(pose_data_list)} frames")
     return pose_data_list, None
 
+def draw_landmarks_from_data(frame, landmarks_data, width, height):
+    """Draw pose landmarks on frame using stored normalized coordinates (NO MediaPipe processing)"""
+    if not landmarks_data or len(landmarks_data) < 17:
+        return frame
+    
+    # Convert normalized coordinates to pixel coordinates
+    landmark_points = []
+    for landmark in landmarks_data:
+        x = int(landmark['x'] * width)
+        y = int(landmark['y'] * height)
+        landmark_points.append((x, y))
+    
+    # MediaPipe pose connections (simplified)
+    connections = [
+        (0, 1), (1, 2), (2, 3), (3, 7),  # Left face
+        (0, 4), (4, 5), (5, 6), (6, 8),  # Right face
+        (9, 10),  # Mouth
+        (11, 12),  # Shoulders
+        (11, 13), (13, 15),  # Left arm
+        (12, 14), (14, 16),  # Right arm
+        (11, 23), (12, 24),  # Torso sides
+        (23, 24),  # Hips
+        (23, 25), (25, 27),  # Left leg
+        (24, 26), (26, 28),  # Right leg
+        (27, 29), (29, 31),  # Left foot
+        (28, 30), (30, 32),  # Right foot
+        (15, 17), (15, 19), (15, 21),  # Left hand
+        (16, 18), (16, 20), (16, 22),  # Right hand
+    ]
+    
+    # Draw connections (black outline + white line)
+    for start_idx, end_idx in connections:
+        if start_idx < len(landmark_points) and end_idx < len(landmark_points):
+            cv2.line(frame, landmark_points[start_idx], landmark_points[end_idx], (0, 0, 0), 3)
+            cv2.line(frame, landmark_points[start_idx], landmark_points[end_idx], (255, 255, 255), 2)
+    
+    # Draw keypoints
+    for i, point in enumerate(landmark_points):
+        cv2.circle(frame, point, 4, (0, 0, 0), -1)
+        cv2.circle(frame, point, 3, (255, 255, 255), -1)
+    
+    return frame
+
 def create_annotated_video(video_path, output_path, pose_data_list, fog_predictions=None):
-    """Create annotated video with pose overlay and optional FoG indicators"""
+    """Create annotated video with pose overlay (uses stored landmarks, NO MediaPipe re-processing)"""
+    global processing_status
+    
     print(f"Creating annotated video: {output_path}")
+    processing_status = "Creating annotated video..."
+    
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return False, f"Could not open video file: {video_path}"
@@ -423,6 +519,7 @@ def create_annotated_video(video_path, output_path, pose_data_list, fog_predicti
     fps = cap.get(cv2.CAP_PROP_FPS)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     
     # Create video writer
     fourcc = cv2.VideoWriter_fourcc(*'mp4v')
@@ -433,8 +530,8 @@ def create_annotated_video(video_path, output_path, pose_data_list, fog_predicti
     fog_by_frame = {}
     if fog_predictions:
         # Match predictions to frames by timestamp
-        for i, pose_data in enumerate(pose_data_list):
-            frame_ts = pose_data['timestamp']
+        for i, pd in enumerate(pose_data_list):
+            frame_ts = pd['timestamp']
             closest_pred = None
             min_diff = float('inf')
             for pred in fog_predictions:
@@ -451,36 +548,29 @@ def create_annotated_video(video_path, output_path, pose_data_list, fog_predicti
         if not ret:
             break
         
-        # Convert BGR to RGB for MediaPipe
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        
-        # Get pose data for this frame
+        # Get pose data for this frame and draw using STORED landmarks (NO MediaPipe!)
         if frame_idx in pose_by_frame:
-            # Re-process to get landmarks for drawing
-            results = pose.process(frame_rgb)
-            if results.pose_landmarks:
-                mp_drawing.draw_landmarks(
-                    frame_rgb,
-                    results.pose_landmarks,
-                    mp_pose.POSE_CONNECTIONS,
-                    mp_drawing.DrawingSpec(color=(255, 255, 255), thickness=2, circle_radius=2),
-                    mp_drawing.DrawingSpec(color=(0, 0, 0), thickness=2)
-                )
+            frame_data = pose_by_frame[frame_idx]
+            landmarks = frame_data.get('landmarks', [])
+            
+            # Draw landmarks from stored data
+            if landmarks:
+                frame = draw_landmarks_from_data(frame, landmarks, width, height)
             
             # Add FoG indicator if available
             if frame_idx in fog_by_frame and fog_by_frame[frame_idx]:
-                # Draw red overlay or text indicating FoG
-                cv2.rectangle(frame_rgb, (10, 10), (200, 60), (255, 0, 0), -1)
-                cv2.putText(frame_rgb, "FoG DETECTED", (20, 40), 
+                # Draw red overlay indicating FoG
+                cv2.rectangle(frame, (10, 10), (250, 60), (0, 0, 255), -1)
+                cv2.putText(frame, "FoG DETECTED", (20, 45), 
                            cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
         
-        # Convert back to BGR for video writer
-        frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
-        out.write(frame_bgr)
+        out.write(frame)
         
         frame_idx += 1
         if frame_idx % 30 == 0:
-            print(f"  Annotated {frame_idx} frames...")
+            progress = (frame_idx / total_frames * 100) if total_frames > 0 else 0
+            processing_status = f"Creating video: {frame_idx}/{total_frames} ({progress:.0f}%)"
+            print(f"  Annotated {frame_idx}/{total_frames} frames...")
     
     cap.release()
     out.release()
@@ -595,13 +685,15 @@ def start_session():
 @app.route('/stop_session', methods=['POST'])
 def stop_session():
     """Stop the current recording session, process video, and save data"""
-    global is_recording, output_file, video_file, camera
+    global is_recording, is_processing, processing_status, output_file, video_file, camera
     
     try:
-        if not is_recording:
-            return jsonify({'status': 'error', 'message': 'No session running'}), 400
-        
-        is_recording = False
+    if not is_recording:
+        return jsonify({'status': 'error', 'message': 'No session running'}), 400
+    
+    is_recording = False
+        is_processing = True
+        processing_status = "Stopping video recording..."
         
         # Stop video recording
         global video_writer
@@ -616,6 +708,8 @@ def stop_session():
                 video_writer = None
         
         if not video_file or not os.path.exists(video_file):
+            is_processing = False
+            processing_status = ""
             output_file = None
             video_file = None
             return jsonify({
@@ -623,11 +717,14 @@ def stop_session():
                 'message': 'Video file not found'
             }), 500
         
-        # Process video to extract pose data
+        # Process video to extract pose data (MediaPipe runs HERE!)
+        processing_status = "Processing video with MediaPipe..."
         print("Processing video for pose extraction...")
         pose_data_list, error = process_video_for_pose(video_file)
         
         if error:
+            is_processing = False
+            processing_status = ""
             output_file = None
             video_file = None
             return jsonify({
@@ -636,6 +733,8 @@ def stop_session():
             }), 500
         
         if not pose_data_list or len(pose_data_list) == 0:
+            is_processing = False
+            processing_status = ""
             output_file = None
             video_file = None
             return jsonify({
@@ -644,6 +743,7 @@ def stop_session():
             }), 500
         
         # Save initial JSON without inference
+        processing_status = "Saving pose data..."
         saved_file = output_file
         frames_count = len(pose_data_list)
         session_data = {
@@ -669,9 +769,10 @@ def stop_session():
         
         if model_interpreter is not None:
             try:
+                processing_status = "Running FoG model inference..."
                 print("Running FoG inference...")
-                predictions, error = run_inference_on_session(saved_file)
-                if error:
+            predictions, error = run_inference_on_session(saved_file)
+            if error:
                     print(f"Inference error: {error}")
                 elif predictions:
                     # Create a lookup dict from timestamp to prediction
@@ -683,7 +784,7 @@ def stop_session():
                         # Find closest prediction by timestamp
                         if frame_ts in pred_lookup:
                             frame['FoG'] = pred_lookup[frame_ts]
-                        else:
+            else:
                             # Find closest timestamp match (within 0.1 second tolerance)
                             closest_pred = None
                             min_diff = float('inf')
@@ -715,6 +816,7 @@ def stop_session():
                 traceback.print_exc()
         
         # Create annotated video with pose overlay and FoG indicators
+        processing_status = "Creating annotated video..."
         original_video_file = video_file  # Save before clearing
         annotated_video_file = video_file.replace('.mp4', '_annotated.mp4')
         print("Creating annotated video...")
@@ -724,6 +826,9 @@ def stop_session():
             print(f"Warning: Failed to create annotated video: {error}")
             annotated_video_file = None
         
+        # Done processing!
+        is_processing = False
+        processing_status = "Complete!"
         output_file = None
         video_file = None
         
@@ -741,7 +846,9 @@ def stop_session():
         import traceback
         traceback.print_exc()
         is_recording = False
-        output_file = None
+        is_processing = False
+        processing_status = f"Error: {str(e)}"
+    output_file = None
         video_file = None
         # Clean up video writer
         global video_writer
@@ -751,17 +858,19 @@ def stop_session():
             except:
                 pass
             video_writer = None
-        return jsonify({
+    return jsonify({
             'status': 'error',
             'message': f'Server error: {str(e)}'
         }), 500
 
 @app.route('/status', methods=['GET'])
 def get_status():
-    """Get current session status"""
-    global is_recording, output_file, camera, current_frame, model_interpreter
+    """Get current session status including processing state"""
+    global is_recording, is_processing, processing_status, output_file, camera, current_frame, model_interpreter
     return jsonify({
         'is_recording': is_recording,
+        'is_processing': is_processing,
+        'processing_status': processing_status,
         'output_file': output_file,
         'camera_initialized': camera is not None,
         'camera_working': camera is not None and current_frame is not None,
