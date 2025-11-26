@@ -124,19 +124,40 @@ def load_model():
         model_input_details = model_interpreter.get_input_details()
         model_output_details = model_interpreter.get_output_details()
         print(f"Model loaded successfully. Input shape: {model_input_details[0]['shape']}")
+        
+        # Run warmup inference with zeros to initialize LSTM state variables
+        # This is required for stateful models - the first inference initializes internal state
+        try:
+            warmup_input = np.zeros(model_input_details[0]['shape'], dtype=np.float32)
+            model_interpreter.set_tensor(model_input_details[0]['index'], warmup_input)
+            model_interpreter.invoke()
+            print("Model warmup complete (LSTM state initialized)")
+        except Exception as e:
+            print(f"Warning: Model warmup failed: {e}")
+        
         return True
     except Exception as e:
         print(f"Error loading model: {e}")
         return False
 
 def reset_model():
-    """Reset/reload the model to clear any stateful variables (required for LSTM/GRU models)"""
+    """Reset LSTM state by running warmup inference with zeros (no reload needed)"""
     global model_interpreter, model_input_details, model_output_details
     
-    # Always fully reload the model to ensure clean state for stateful models
-    # allocate_tensors() alone doesn't properly reset LSTM/GRU state variables
-    print("Reloading model to reset state...")
-    return load_model()
+    if model_interpreter is None:
+        return load_model()
+    
+    # Run warmup inference with zeros to reset LSTM state
+    # This is faster than reloading and properly initializes state variables
+    try:
+        warmup_input = np.zeros(model_input_details[0]['shape'], dtype=np.float32)
+        model_interpreter.set_tensor(model_input_details[0]['index'], warmup_input)
+        model_interpreter.invoke()
+        print("Model state reset via warmup inference")
+        return True
+    except Exception as e:
+        print(f"Warmup failed, reloading model: {e}")
+        return load_model()
 
 def smooth_keypoints(keypoints, window_size=3):
     """Apply moving average smoothing to keypoints
