@@ -494,7 +494,7 @@ if final_model is not None:
     final_model.save(model_path)
     print(f"✓ Model saved to: {model_path}")
     
-    # Try to convert to TensorFlow Lite for Raspberry Pi
+    # Try to convert to TensorFlow Lite for Raspberry Pi (compatible with tflite-runtime 2.14.0)
     print("\nAttempting TensorFlow Lite conversion...")
     tflite_path = '/kaggle/working/fog_video_model.tflite'
     
@@ -502,7 +502,11 @@ if final_model is not None:
         try:
             converter = tf.lite.TFLiteConverter.from_keras_model(final_model)
             converter.optimizations = [tf.lite.Optimize.DEFAULT]
-            converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS, tf.lite.OpsSet.SELECT_TF_OPS]
+            # Use only TFLITE_BUILTINS (no SELECT_TF_OPS) for compatibility with tflite-runtime 2.14.0
+            converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
+            # Use old converter to avoid newer opcode versions like FULLY_CONNECTED v12
+            if hasattr(converter, 'experimental_new_converter'):
+                converter.experimental_new_converter = False
             converter._experimental_lower_tensor_list_ops = False
             tflite_model = converter.convert()
             with open(tflite_path, 'wb') as f:

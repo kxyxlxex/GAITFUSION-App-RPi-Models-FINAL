@@ -435,10 +435,10 @@ def main():
     
     interpreter, input_details, output_details = model_result
     
-    # Find mp_test2, 3, 4, 5.json files
+    # Find mp_test2, 3, 4, 5, 6, 7.json files
     dataset_path = '/kaggle/input/process-test-files-kaggle'
     test_files = []
-    for num in [2, 3, 4, 5]:
+    for num in [2, 3, 4, 5, 6, 7]:
         json_file = os.path.join(dataset_path, f'mp_test{num}.json')
         if os.path.exists(json_file):
             test_files.append(json_file)
@@ -446,7 +446,7 @@ def main():
             print(f"Warning: {json_file} not found")
     
     if not test_files:
-        print("No mp_test*.json files found (2, 3, 4, 5).")
+        print("No mp_test*.json files found (2, 3, 4, 5, 6, 7).")
         return
     
     print(f"\nFound {len(test_files)} test file(s).\n")
