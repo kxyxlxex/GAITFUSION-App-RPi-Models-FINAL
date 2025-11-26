@@ -42,8 +42,9 @@ is_recording = False
 frame_lock = Lock()
 camera_lock = Lock()
 current_frame = None
-pose_data = []
 output_file = None
+video_file = None
+video_writer = None
 
 MODEL_PATH = 'fog_video_model.tflite'
 WINDOW_PTS = 300
@@ -363,44 +364,132 @@ def get_frame():
         print(f"Error capturing frame: {e}")
         return None
 
-def process_frame(frame):
-    """Process frame with MediaPipe pose estimation"""
-    if frame is None:
-        return None, None
+def process_video_for_pose(video_path):
+    """Process video file to extract pose landmarks"""
+    print(f"Processing video for pose extraction: {video_path}")
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return None, f"Could not open video file: {video_path}"
     
-    results = pose.process(frame)
-    annotated_frame = frame.copy()
-    if results.pose_landmarks:
-        mp_drawing.draw_landmarks(
-            annotated_frame,
-            results.pose_landmarks,
-            mp_pose.POSE_CONNECTIONS,
-            mp_drawing.DrawingSpec(color=(255, 255, 255), thickness=2, circle_radius=2),
-            mp_drawing.DrawingSpec(color=(0, 0, 0), thickness=2)
-        )
-    annotated_frame = cv2.cvtColor(annotated_frame, cv2.COLOR_RGB2BGR)
-    return annotated_frame, results
+    pose_data_list = []
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    start_time = time.time()
+    
+    frame_idx = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        
+        # Convert BGR to RGB for MediaPipe
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        
+        # Process with MediaPipe
+        results = pose.process(frame_rgb)
+        
+        # Calculate timestamp (use video time or real time)
+        timestamp = start_time + (frame_idx / fps) if fps > 0 else time.time()
+        
+        if results.pose_landmarks:
+            landmark_data = {
+                'timestamp': timestamp,
+                'landmarks': []
+            }
+            for landmark in results.pose_landmarks.landmark:
+                landmark_data['landmarks'].append({
+                    'x': landmark.x,
+                    'y': landmark.y,
+                    'z': landmark.z,
+                    'visibility': landmark.visibility
+                })
+            pose_data_list.append(landmark_data)
+        
+        frame_idx += 1
+        if frame_idx % 30 == 0:
+            print(f"  Processed {frame_idx}/{frame_count} frames...")
+    
+    cap.release()
+    print(f"✓ Extracted pose data from {len(pose_data_list)} frames")
+    return pose_data_list, None
 
-def save_pose_data(results, timestamp):
-    """Save pose landmarks to the current output file"""
-    global output_file
-    if output_file and results.pose_landmarks:
-        landmark_data = {
-            'timestamp': timestamp,
-            'landmarks': []
-        }
-        for landmark in results.pose_landmarks.landmark:
-            landmark_data['landmarks'].append({
-                'x': landmark.x,
-                'y': landmark.y,
-                'z': landmark.z,
-                'visibility': landmark.visibility
-            })
-        pose_data.append(landmark_data)
+def create_annotated_video(video_path, output_path, pose_data_list, fog_predictions=None):
+    """Create annotated video with pose overlay and optional FoG indicators"""
+    print(f"Creating annotated video: {output_path}")
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return False, f"Could not open video file: {video_path}"
+    
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    
+    # Create video writer
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+    
+    # Create lookup for pose data and FoG predictions by frame index
+    pose_by_frame = {i: data for i, data in enumerate(pose_data_list)}
+    fog_by_frame = {}
+    if fog_predictions:
+        # Match predictions to frames by timestamp
+        for i, pose_data in enumerate(pose_data_list):
+            frame_ts = pose_data['timestamp']
+            closest_pred = None
+            min_diff = float('inf')
+            for pred in fog_predictions:
+                diff = abs(pred['timestamp'] - frame_ts)
+                if diff < min_diff and diff < 0.1:
+                    min_diff = diff
+                    closest_pred = pred
+            if closest_pred:
+                fog_by_frame[i] = closest_pred['prediction'] == 1
+    
+    frame_idx = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        
+        # Convert BGR to RGB for MediaPipe
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        
+        # Get pose data for this frame
+        if frame_idx in pose_by_frame:
+            # Re-process to get landmarks for drawing
+            results = pose.process(frame_rgb)
+            if results.pose_landmarks:
+                mp_drawing.draw_landmarks(
+                    frame_rgb,
+                    results.pose_landmarks,
+                    mp_pose.POSE_CONNECTIONS,
+                    mp_drawing.DrawingSpec(color=(255, 255, 255), thickness=2, circle_radius=2),
+                    mp_drawing.DrawingSpec(color=(0, 0, 0), thickness=2)
+                )
+            
+            # Add FoG indicator if available
+            if frame_idx in fog_by_frame and fog_by_frame[frame_idx]:
+                # Draw red overlay or text indicating FoG
+                cv2.rectangle(frame_rgb, (10, 10), (200, 60), (255, 0, 0), -1)
+                cv2.putText(frame_rgb, "FoG DETECTED", (20, 40), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        
+        # Convert back to BGR for video writer
+        frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+        out.write(frame_bgr)
+        
+        frame_idx += 1
+        if frame_idx % 30 == 0:
+            print(f"  Annotated {frame_idx} frames...")
+    
+    cap.release()
+    out.release()
+    print(f"✓ Created annotated video: {output_path}")
+    return True, None
 
 def video_capture_worker():
-    """Worker thread for continuous video capture and processing"""
-    global current_frame, is_recording, pose_data, output_file
+    """Worker thread for continuous video preview and recording"""
+    global current_frame, video_writer, is_recording
     
     frame_interval = 1.0 / 30
     
@@ -408,14 +497,18 @@ def video_capture_worker():
         loop_start = time.time()
         frame = get_frame()
         if frame is not None:
-            timestamp = time.time()
-            annotated_frame, results = process_frame(frame)
+            # Convert RGB to BGR for display and video
+            frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            
+            # Write to video if recording
+            if is_recording and video_writer is not None:
+                try:
+                    video_writer.write(frame_bgr)
+                except Exception as e:
+                    print(f"Error writing video frame: {e}")
             
             with frame_lock:
-                current_frame = annotated_frame
-            
-            if is_recording and output_file and results.pose_landmarks:
-                save_pose_data(results, timestamp)
+                current_frame = frame_bgr
         
         elapsed_time = time.time() - loop_start
         sleep_time = max(0, frame_interval - elapsed_time)
@@ -451,29 +544,58 @@ def video_feed():
 @app.route('/start_session', methods=['POST'])
 def start_session():
     """Start a new recording session"""
-    global is_recording, pose_data, output_file
+    global is_recording, output_file, video_file, video_writer, camera
     
     if is_recording:
         return jsonify({'status': 'error', 'message': 'Session already running'}), 400
     
-    # Create output filename with timestamp
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    filename = f'pose_session_{timestamp}.json'
-    output_file = os.path.join(OUTPUT_DIR, filename)
+    if camera is None:
+        return jsonify({'status': 'error', 'message': 'Camera not initialized'}), 500
     
-    pose_data = []
+    # Get camera resolution for video writer
+    try:
+        camera_config = camera.camera_configuration()
+        width = camera_config['main']['size'][0]
+        height = camera_config['main']['size'][1]
+    except:
+        # Fallback to default
+        width, height = 640, 480
+    
+    # Create output filenames with timestamp
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    json_filename = f'pose_session_{timestamp}.json'
+    video_filename = f'pose_session_{timestamp}.mp4'
+    output_file = os.path.join(OUTPUT_DIR, json_filename)
+    video_file = os.path.join(OUTPUT_DIR, video_filename)
+    
+    try:
+        # Create video writer
+        print(f"Starting video recording: {video_file} ({width}x{height})")
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        video_writer = cv2.VideoWriter(video_file, fourcc, 30.0, (width, height))
+        
+        if not video_writer.isOpened():
+            raise Exception("Failed to open video writer")
+        
+        print("✓ Video recording started")
+    except Exception as e:
+        print(f"Failed to start video recording: {e}")
+        video_writer = None
+        return jsonify({'status': 'error', 'message': f'Failed to start video recording: {str(e)}'}), 500
+    
     is_recording = True
     
     return jsonify({
         'status': 'success',
         'message': 'Session started',
-        'output_file': output_file
+        'output_file': output_file,
+        'video_file': video_file
     })
 
 @app.route('/stop_session', methods=['POST'])
 def stop_session():
-    """Stop the current recording session and save data"""
-    global is_recording, pose_data, output_file
+    """Stop the current recording session, process video, and save data"""
+    global is_recording, output_file, video_file, camera
     
     try:
         if not is_recording:
@@ -481,89 +603,137 @@ def stop_session():
         
         is_recording = False
         
-        if output_file and pose_data:
-            # First save without inference results
-            saved_file = output_file
-            frames_count = len(pose_data)
-            session_data = {
-                'session_info': {
-                    'start_time': pose_data[0]['timestamp'] if pose_data else None,
-                    'end_time': pose_data[-1]['timestamp'] if pose_data else None,
-                    'total_frames': frames_count,
-                    'inference_complete': False
-                },
-                'pose_data': list(pose_data)  # Make a copy
-            }
-            
-            with open(saved_file, 'w') as f:
-                json.dump(session_data, f, indent=2)
-            
-            print(f"Session saved to {saved_file} with {frames_count} frames")
-            
-            # Run inference if model is available
-            inference_success = False
-            fog_count = 0
-            
-            if model_interpreter is not None:
-                try:
-                    print("Running FoG inference...")
-                    predictions, error = run_inference_on_session(saved_file)
-                    if error:
-                        print(f"Inference error: {error}")
-                    elif predictions:
-                        # Create a lookup dict from timestamp to prediction
-                        pred_lookup = {p['timestamp']: p['prediction'] for p in predictions}
-                        
-                        # Add FoG field to each frame in pose_data
-                        for frame in session_data['pose_data']:
-                            frame_ts = frame['timestamp']
-                            # Find closest prediction by timestamp
-                            if frame_ts in pred_lookup:
-                                frame['FoG'] = pred_lookup[frame_ts]
-                            else:
-                                # Find closest timestamp match (within 0.1 second tolerance)
-                                closest_pred = None
-                                min_diff = float('inf')
-                                for pred in predictions:
-                                    diff = abs(pred['timestamp'] - frame_ts)
-                                    if diff < min_diff and diff < 0.1:
-                                        min_diff = diff
-                                        closest_pred = pred
-                                frame['FoG'] = closest_pred['prediction'] if closest_pred else None
-                            
-                            if frame.get('FoG') == 1:
-                                fog_count += 1
-                        
-                        # Update session info
-                        session_data['session_info']['inference_complete'] = True
-                        session_data['session_info']['inference_timestamp'] = time.time()
-                        session_data['session_info']['fog_frames'] = fog_count
-                        session_data['session_info']['fog_percentage'] = round(fog_count / frames_count * 100, 2) if frames_count > 0 else 0
-                        
-                        # Re-save with FoG predictions included
-                        with open(saved_file, 'w') as f:
-                            json.dump(session_data, f, indent=2)
-                        
-                        inference_success = True
-                        print(f"✓ Inference complete! FoG detected in {fog_count}/{frames_count} frames ({session_data['session_info']['fog_percentage']}%)")
-                except Exception as e:
-                    print(f"Inference failed: {e}")
-                    import traceback
-                    traceback.print_exc()
-            
+        # Stop video recording
+        global video_writer
+        if video_writer is not None:
+            try:
+                print("Stopping video recording...")
+                video_writer.release()
+                video_writer = None
+                print(f"✓ Video saved: {video_file}")
+            except Exception as e:
+                print(f"Error stopping video recording: {e}")
+                video_writer = None
+        
+        if not video_file or not os.path.exists(video_file):
             output_file = None
+            video_file = None
             return jsonify({
-                'status': 'success',
-                'message': 'Session stopped and saved' + (' with FoG inference' if inference_success else ''),
-                'output_file': saved_file,
-                'frames_recorded': frames_count
-            })
+                'status': 'error',
+                'message': 'Video file not found'
+            }), 500
+        
+        # Process video to extract pose data
+        print("Processing video for pose extraction...")
+        pose_data_list, error = process_video_for_pose(video_file)
+        
+        if error:
+            output_file = None
+            video_file = None
+            return jsonify({
+                'status': 'error',
+                'message': f'Failed to process video: {error}'
+            }), 500
+        
+        if not pose_data_list or len(pose_data_list) == 0:
+            output_file = None
+            video_file = None
+            return jsonify({
+                'status': 'error',
+                'message': 'No pose data extracted from video'
+            }), 500
+        
+        # Save initial JSON without inference
+        saved_file = output_file
+        frames_count = len(pose_data_list)
+        session_data = {
+            'session_info': {
+                'start_time': pose_data_list[0]['timestamp'] if pose_data_list else None,
+                'end_time': pose_data_list[-1]['timestamp'] if pose_data_list else None,
+                'total_frames': frames_count,
+                'inference_complete': False,
+                'video_file': video_file
+            },
+            'pose_data': pose_data_list
+        }
+        
+        with open(saved_file, 'w') as f:
+            json.dump(session_data, f, indent=2)
+        
+        print(f"✓ Pose data saved to {saved_file} with {frames_count} frames")
+        
+        # Run inference if model is available
+        inference_success = False
+        fog_count = 0
+        predictions = None
+        
+        if model_interpreter is not None:
+            try:
+                print("Running FoG inference...")
+                predictions, error = run_inference_on_session(saved_file)
+                if error:
+                    print(f"Inference error: {error}")
+                elif predictions:
+                    # Create a lookup dict from timestamp to prediction
+                    pred_lookup = {p['timestamp']: p['prediction'] for p in predictions}
+                    
+                    # Add FoG field to each frame in pose_data
+                    for frame in session_data['pose_data']:
+                        frame_ts = frame['timestamp']
+                        # Find closest prediction by timestamp
+                        if frame_ts in pred_lookup:
+                            frame['FoG'] = pred_lookup[frame_ts]
+                        else:
+                            # Find closest timestamp match (within 0.1 second tolerance)
+                            closest_pred = None
+                            min_diff = float('inf')
+                            for pred in predictions:
+                                diff = abs(pred['timestamp'] - frame_ts)
+                                if diff < min_diff and diff < 0.1:
+                                    min_diff = diff
+                                    closest_pred = pred
+                            frame['FoG'] = closest_pred['prediction'] if closest_pred else None
+                        
+                        if frame.get('FoG') == 1:
+                            fog_count += 1
+                    
+                    # Update session info
+                    session_data['session_info']['inference_complete'] = True
+                    session_data['session_info']['inference_timestamp'] = time.time()
+                    session_data['session_info']['fog_frames'] = fog_count
+                    session_data['session_info']['fog_percentage'] = round(fog_count / frames_count * 100, 2) if frames_count > 0 else 0
+                    
+                    # Re-save with FoG predictions included
+                    with open(saved_file, 'w') as f:
+                        json.dump(session_data, f, indent=2)
+                    
+                    inference_success = True
+                    print(f"✓ Inference complete! FoG detected in {fog_count}/{frames_count} frames ({session_data['session_info']['fog_percentage']}%)")
+            except Exception as e:
+                print(f"Inference failed: {e}")
+                import traceback
+                traceback.print_exc()
+        
+        # Create annotated video with pose overlay and FoG indicators
+        original_video_file = video_file  # Save before clearing
+        annotated_video_file = video_file.replace('.mp4', '_annotated.mp4')
+        print("Creating annotated video...")
+        success, error = create_annotated_video(video_file, annotated_video_file, pose_data_list, predictions)
+        
+        if not success:
+            print(f"Warning: Failed to create annotated video: {error}")
+            annotated_video_file = None
         
         output_file = None
+        video_file = None
+        
         return jsonify({
             'status': 'success',
-            'message': 'Session stopped',
-            'frames_recorded': len(pose_data) if pose_data else 0
+            'message': 'Session stopped and processed' + (' with FoG inference' if inference_success else ''),
+            'output_file': saved_file,
+            'video_file': original_video_file,
+            'annotated_video_file': annotated_video_file,
+            'frames_recorded': frames_count
         })
     
     except Exception as e:
@@ -572,6 +742,15 @@ def stop_session():
         traceback.print_exc()
         is_recording = False
         output_file = None
+        video_file = None
+        # Clean up video writer
+        global video_writer
+        if video_writer is not None:
+            try:
+                video_writer.release()
+            except:
+                pass
+            video_writer = None
         return jsonify({
             'status': 'error',
             'message': f'Server error: {str(e)}'
@@ -584,7 +763,6 @@ def get_status():
     return jsonify({
         'is_recording': is_recording,
         'output_file': output_file,
-        'frames_recorded': len(pose_data) if pose_data else 0,
         'camera_initialized': camera is not None,
         'camera_working': camera is not None and current_frame is not None,
         'model_loaded': model_interpreter is not None
