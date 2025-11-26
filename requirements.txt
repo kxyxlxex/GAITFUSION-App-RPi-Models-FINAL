@@ -4,5 +4,7 @@ mediapipe==0.10.8
 numpy==1.24.2
 picamera2==0.3.12
 tflite-runtime==2.14.0
-# Note: If model uses FULLY_CONNECTED opcode version 12, you may need to rebuild
-# the model with an older TensorFlow version, or use a newer tflite-runtime if available
+tensorflow==2.15.0
+# Note: tflite-runtime is for app.py (TFLite model)
+# tensorflow is for tfapp.py (full Keras .h5 model)
+# Install both to support either version

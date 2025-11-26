@@ -70,8 +70,10 @@ pip install -r requirements.txt
 echo "  - Upgrading picamera2 to latest version"
 pip install --upgrade picamera2
 
-# Note: tflite-runtime is optimized for Raspberry Pi ARM processors
-# If tflite-runtime installation fails, TensorFlow Lite will fall back to full tensorflow
+# Note: Both tflite-runtime and tensorflow are installed:
+#   - tflite-runtime: optimized for Raspberry Pi ARM, used by app.py
+#   - tensorflow: full framework with Keras support, used by tfapp.py
+# TensorFlow installation may take several minutes on Raspberry Pi
 
 # Note: picamera2 from pip will use the system-installed libcamera
 # If picamera2 was installed via apt above, pip upgrade will update it anyway
@@ -92,7 +94,8 @@ echo "=========================================="
 echo ""
 echo "To run the application:"
 echo "  source venv/bin/activate"
-echo "  python3 app.py"
+echo "  python3 app.py      # For TFLite model (.tflite)"
+echo "  python3 tfapp.py    # For TensorFlow Keras model (.h5)"
 echo ""
 echo "The web interface will be available at:"
 echo "  http://localhost:5000"
