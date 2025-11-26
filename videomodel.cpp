@@ -485,7 +485,7 @@ if not found_target and TEST_SUBJECT_NUMBER:
     exit(1)
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# SAVE MODEL
+# SAVE MODEL (FIXED VERSION)
 # ═══════════════════════════════════════════════════════════════════════════════
 if final_model is not None:
     print(f"\n═══ Saving Model ═══")
@@ -500,23 +500,66 @@ if final_model is not None:
     
     with tf.device('/CPU:0'):
         try:
-            converter = tf.lite.TFLiteConverter.from_keras_model(final_model)
+            # Method: Use concrete function (most reliable for Bidirectional LSTM)
+            print("  → Creating concrete function for conversion...")
+            
+            # Define concrete function with explicit input signature
+            @tf.function(input_signature=[tf.TensorSpec(shape=[1, WINDOW_PTS, NUM_KEYPOINTS * 2], dtype=tf.float32)])
+            def serving_fn(x):
+                return final_model(x, training=False)
+            
+            # Get concrete function
+            concrete_func = serving_fn.get_concrete_function()
+            
+            print("  → Converting to TensorFlow Lite...")
+            converter = tf.lite.TFLiteConverter.from_concrete_functions([concrete_func], final_model)
             converter.optimizations = [tf.lite.Optimize.DEFAULT]
-            # Use only TFLITE_BUILTINS (no SELECT_TF_OPS) for compatibility with tflite-runtime 2.14.0
+            # Use only TFLITE_BUILTINS for compatibility with tflite-runtime 2.14.0
             converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
-            # Use old converter to avoid newer opcode versions like FULLY_CONNECTED v12
-            if hasattr(converter, 'experimental_new_converter'):
-                converter.experimental_new_converter = False
-            converter._experimental_lower_tensor_list_ops = False
+            
             tflite_model = converter.convert()
             with open(tflite_path, 'wb') as f:
                 f.write(tflite_model)
             print(f"✓ TensorFlow Lite model saved to: {tflite_path}")
-        except Exception as e:
-            print(f"⚠ TFLite conversion failed: {e}")
-            print(f"  → Use .h5 model with full TensorFlow on Raspberry Pi")
+            
+        except Exception as e1:
+            print(f"⚠ Concrete function method failed: {e1}")
+            print("\n  → Trying alternative: rebuild model and convert...")
+            
+            try:
+                # Alternative: Save to .keras format, reload, then convert
+                keras_path = '/kaggle/working/temp_model.keras'
+                print("  → Saving model to .keras format...")
+                final_model.save(keras_path)
+                
+                print("  → Reloading model...")
+                reloaded_model = tf.keras.models.load_model(keras_path)
+                
+                # Warm up the model
+                dummy_input = np.zeros((1, WINDOW_PTS, NUM_KEYPOINTS * 2), dtype=np.float32)
+                _ = reloaded_model(dummy_input, training=False)
+                
+                print("  → Converting reloaded model...")
+                converter = tf.lite.TFLiteConverter.from_keras_model(reloaded_model)
+                converter.optimizations = [tf.lite.Optimize.DEFAULT]
+                converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
+                
+                tflite_model = converter.convert()
+                with open(tflite_path, 'wb') as f:
+                    f.write(tflite_model)
+                print(f"✓ TensorFlow Lite model saved to: {tflite_path}")
+                
+                # Cleanup
+                import os
+                if os.path.exists(keras_path):
+                    os.remove(keras_path)
+                    
+            except Exception as e2:
+                print(f"⚠ Alternative method also failed: {e2}")
+                import traceback
+                traceback.print_exc()
+                print(f"\n  → Use .h5 model with full TensorFlow on Raspberry Pi")
     
     print(f"\n✓ Model can now be used for inference on mp_test files")
 else:
     print("❌ No model was trained!")
-

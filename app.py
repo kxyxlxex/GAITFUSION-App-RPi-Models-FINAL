@@ -9,14 +9,12 @@ from threading import Thread, Lock
 import time
 from picamera2 import Picamera2
 
-# Try to import Transform - may not be available in all versions
 try:
     from libcamera import Transform
     HAS_TRANSFORM = True
 except ImportError:
     HAS_TRANSFORM = False
 
-# Try to import TensorFlow Lite
 try:
     import tflite_runtime.interpreter as tflite
     TFLITE_AVAILABLE = True
@@ -31,16 +29,14 @@ except ImportError:
 
 app = Flask(__name__)
 
-# MediaPipe setup
 mp_pose = mp.solutions.pose
 mp_drawing = mp.solutions.drawing_utils
 pose = mp_pose.Pose(
-    model_complexity=2,  # 0=Lite (faster), 1=Heavy (default), 2=Full (most accurate)
-    min_detection_confidence=0.5,
-    min_tracking_confidence=0.5
+    model_complexity=2,
+    min_detection_confidence=0.1,
+    min_tracking_confidence=0.1
 )
 
-# Global variables for video capture
 camera = None
 is_recording = False
 frame_lock = Lock()
@@ -49,18 +45,13 @@ current_frame = None
 pose_data = []
 output_file = None
 
-# Model configuration (matching videomodel.cpp)
 MODEL_PATH = 'fog_video_model.tflite'
-WINDOW_PTS = 300  # 10 seconds at 30Hz
-LOWER_BODY_INDICES = [13, 14, 15, 16]  # left_knee, right_knee, left_ankle, right_ankle
+WINDOW_PTS = 300
+LOWER_BODY_INDICES = [13, 14, 15, 16]
 NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
 SMOOTHING_WINDOW = 3
+PREDICTION_THRESHOLD = 0.5  # Default threshold (optimal threshold from training should be used)
 
-# Coordinate conversion: MediaPipe (normalized 0-1) -> ViTPose (pixel coordinates)
-# ViTPose format: (x, y) - verified from videomodel.cpp line 172: x, y = keypoints[idx][0], keypoints[idx][1]
-# MediaPipe processes frames at camera resolution (640x480), outputs normalized (0-1)
-# ViTPose training data dimensions: 1280x720
-# Conversion: normalized -> camera pixels (640x480) -> ViTPose pixels (1280x720)
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 VITPOSE_WIDTH = 1280
@@ -68,23 +59,17 @@ VITPOSE_HEIGHT = 720
 
 def mp_to_vitpose(x_norm, y_norm, camera_w=CAMERA_WIDTH, camera_h=CAMERA_HEIGHT, 
                   target_w=VITPOSE_WIDTH, target_h=VITPOSE_HEIGHT):
-    """Convert MediaPipe normalized coords to ViTPose pixel coords (x, y format)
-    MediaPipe coords are normalized relative to camera resolution, scale to ViTPose resolution
-    """
-    # First convert normalized to camera pixels, then scale to target resolution
+    """Convert MediaPipe normalized coords to ViTPose pixel coords"""
     x_camera = x_norm * camera_w
     y_camera = y_norm * camera_h
-    # Scale from camera resolution to ViTPose resolution
     x_vitpose = x_camera * (target_w / camera_w)
     y_vitpose = y_camera * (target_h / camera_h)
     return x_vitpose, y_vitpose
 
-# Model inference
 model_interpreter = None
 model_input_details = None
 model_output_details = None
 
-# Output directory
 OUTPUT_DIR = 'output'
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -115,19 +100,14 @@ def load_model():
     
     try:
         if hasattr(tflite, 'Interpreter'):
-            # tflite_runtime
             model_interpreter = tflite.Interpreter(model_path=MODEL_PATH)
         else:
-            # tensorflow.lite
             model_interpreter = tflite.Interpreter(MODEL_PATH)
         
         model_interpreter.allocate_tensors()
         model_input_details = model_interpreter.get_input_details()
         model_output_details = model_interpreter.get_output_details()
-        
-        # Verify input shape
-        expected_shape = model_input_details[0]['shape']
-        print(f"Model loaded successfully. Expected input shape: {expected_shape}")
+        print(f"Model loaded successfully. Input shape: {model_input_details[0]['shape']}")
         return True
     except Exception as e:
         print(f"Error loading model: {e}")
@@ -156,22 +136,18 @@ def process_pose_json_for_inference(json_path):
     if not pose_data_list:
         return None, None
     
-    # Extract keypoints 13, 14, 15, 16 (left_knee, right_knee, left_ankle, right_ankle)
     keypoints_list = []
     timestamps = []
     
     for frame_data in pose_data_list:
         landmarks = frame_data.get('landmarks', [])
-        if len(landmarks) < 17:  # Need at least index 16
+        if len(landmarks) < 17:
             continue
         
-        # Extract x, y coordinates for indices 13, 14, 15, 16
-        # Convert MediaPipe normalized (0-1) to ViTPose pixel coordinates
         frame_kp = []
         for idx in LOWER_BODY_INDICES:
             if idx < len(landmarks):
-                landmark = landmarks[idx]
-                x, y = mp_to_vitpose(landmark['x'], landmark['y'])
+                x, y = mp_to_vitpose(landmarks[idx]['x'], landmarks[idx]['y'])
                 frame_kp.extend([x, y])
             else:
                 frame_kp.extend([0.0, 0.0])
@@ -182,16 +158,13 @@ def process_pose_json_for_inference(json_path):
     if len(keypoints_list) < WINDOW_PTS:
         return None, None
     
-    # Convert to numpy array: (frames, 8) where 8 = 4 keypoints * 2 coordinates
     keypoints = np.array(keypoints_list, dtype=np.float32)
     timestamps = np.array(timestamps)
     
-    # Apply smoothing
     keypoints_reshaped = keypoints.reshape(1, len(keypoints), NUM_KEYPOINTS, 2)
     keypoints_smoothed = smooth_keypoints(keypoints_reshaped, window_size=SMOOTHING_WINDOW)
     keypoints_processed = keypoints_smoothed.reshape(len(keypoints), NUM_KEYPOINTS * 2)
     
-    # Calculate motion features
     keypoints_motion = calculate_motion_features(keypoints_processed.reshape(1, len(keypoints_processed), NUM_KEYPOINTS * 2))
     keypoints_motion = keypoints_motion.reshape(len(keypoints_processed), NUM_KEYPOINTS * 2)
     
@@ -209,14 +182,11 @@ def run_inference_on_session(json_path):
     if keypoints is None:
         return None, "Insufficient data or processing error"
     
-    # Create sliding windows of WINDOW_PTS frames (no overlap, matching training code)
     predictions = []
-    
     n_frames = len(keypoints)
     if n_frames < WINDOW_PTS:
         return None, f"Insufficient frames: {n_frames} < {WINDOW_PTS} required"
     
-    # Calculate number of windows (no overlap, matching videomodel.cpp)
     n_windows = (n_frames - WINDOW_PTS) // WINDOW_PTS + 1
     
     for w in range(n_windows):
@@ -224,59 +194,41 @@ def run_inference_on_session(json_path):
         end_idx = (w + 1) * WINDOW_PTS
         
         if end_idx > n_frames:
-            # Last window - take from the end
             start_idx = n_frames - WINDOW_PTS
             end_idx = n_frames
         
         if start_idx < 0:
             break
         
-        window_data = keypoints[start_idx:end_idx]
+        window_input = keypoints[start_idx:end_idx].reshape(1, WINDOW_PTS, NUM_KEYPOINTS * 2).astype(np.float32)
         
-        # Ensure correct shape: (1, 300, 8)
-        window_input = window_data.reshape(1, WINDOW_PTS, NUM_KEYPOINTS * 2).astype(np.float32)
-        
-        # Run inference
         try:
             model_interpreter.set_tensor(model_input_details[0]['index'], window_input)
             model_interpreter.invoke()
             prediction = model_interpreter.get_tensor(model_output_details[0]['index'])
             
-            # Model output shape: (batch, timesteps, 1) or (batch, 1)
             if len(prediction.shape) == 3:
-                # (batch, timesteps, 1) - take first batch, all timesteps
                 pred_values = prediction[0, :, 0]
             elif len(prediction.shape) == 2:
                 if prediction.shape[1] == 1:
-                    # (batch, 1) - single prediction for the window
-                    pred_value = prediction[0, 0]
-                    pred_values = np.full(WINDOW_PTS, pred_value)
+                    pred_values = np.full(WINDOW_PTS, prediction[0, 0])
                 else:
-                    # (batch, timesteps) - take first batch
                     pred_values = prediction[0, :]
             else:
-                # Single value
                 pred_values = np.full(WINDOW_PTS, float(prediction))
             
-            # Store prediction for each frame in the window
             window_timestamps = timestamps[start_idx:end_idx]
             for i, ts in enumerate(window_timestamps):
                 prob = float(pred_values[i])
-                # Use threshold of 0.75 (optimal from training)
-                pred_binary = 1 if prob > 0.75 else 0
-                
                 predictions.append({
                     'timestamp': float(ts),
                     'probability': prob,
-                    'prediction': pred_binary
+                    'prediction': 1 if prob > PREDICTION_THRESHOLD else 0
                 })
         except Exception as e:
             print(f"Error during inference: {e}")
-            import traceback
-            traceback.print_exc()
             continue
     
-    # Sort by timestamp
     predictions.sort(key=lambda x: x['timestamp'])
     
     return predictions, None
@@ -292,46 +244,32 @@ def init_camera():
         camera = Picamera2()
         
         # Try configurations in order
-        # Explicitly pass transform to avoid internal attribute errors
         configs = []
-        
-        # Configure for 30 fps: FrameDurationLimits in microseconds (1,000,000 / 30 = 33333)
-        fps_30_duration = (33333, 33333)  # min and max microseconds per frame
-        
         if HAS_TRANSFORM:
-            # Try with explicit Transform(0) - no rotation
             configs.extend([
                 lambda: camera.create_video_configuration(
                     main={"size": (640, 480), "format": "RGB888"},
-                    controls={"FrameDurationLimits": fps_30_duration},
                     transform=Transform(0)
                 ),
                 lambda: camera.create_video_configuration(
                     main={"size": (640, 480), "format": "XRGB8888"},
-                    controls={"FrameDurationLimits": fps_30_duration},
                     transform=Transform(0)
                 ),
                 lambda: camera.create_video_configuration(
                     main={"size": (640, 480)},
-                    controls={"FrameDurationLimits": fps_30_duration},
                     transform=Transform(0)
                 ),
-                lambda: camera.create_video_configuration(transform=Transform(0)),
             ])
         
-        # Also try without transform parameter
         configs.extend([
             lambda: camera.create_video_configuration(
-                main={"size": (640, 480), "format": "RGB888"},
-                controls={"FrameDurationLimits": fps_30_duration}
+                main={"size": (640, 480), "format": "RGB888"}
             ),
             lambda: camera.create_video_configuration(
-                main={"size": (640, 480), "format": "XRGB8888"},
-                controls={"FrameDurationLimits": fps_30_duration}
+                main={"size": (640, 480), "format": "XRGB8888"}
             ),
             lambda: camera.create_video_configuration(
-                main={"size": (640, 480)},
-                controls={"FrameDurationLimits": fps_30_duration}
+                main={"size": (640, 480)}
             ),
             lambda: camera.create_video_configuration(),
         ])
@@ -339,30 +277,19 @@ def init_camera():
         for i, config_func in enumerate(configs):
             try:
                 video_config = config_func()
-                # Ensure transform attribute exists before configure() - 
-                # picamera2's configure() may access it internally
-                if not hasattr(video_config, 'transform'):
-                    try:
-                        if HAS_TRANSFORM:
-                            setattr(video_config, 'transform', Transform(0))
-                        else:
-                            # Try setting to 0 or None as fallback
-                            setattr(video_config, 'transform', 0)
-                    except:
-                        pass
+                if not hasattr(video_config, 'transform') and HAS_TRANSFORM:
+                    setattr(video_config, 'transform', Transform(0))
+                
                 camera.configure(video_config)
                 camera.start()
+                
+                # Set frame rate: 30 fps = 33333 microseconds per frame
+                camera.set_controls({"FrameDurationLimits": (33333, 33333)})
                 print(f"Camera initialized successfully (config {i+1})")
                 return True
             except Exception as e:
-                error_msg = str(e)
-                if 'transform' in error_msg.lower():
-                    print(f"Config {i+1} failed (transform issue): {error_msg}")
-                else:
-                    print(f"Config {i+1} failed: {error_msg}")
-                continue  # Try next config
+                continue
         
-        # All configs failed
         print("All camera configurations failed")
         close_camera()
         camera = None
@@ -370,8 +297,6 @@ def init_camera():
         
     except Exception as e:
         print(f"Camera initialization error: {e}")
-        import traceback
-        traceback.print_exc()
         close_camera()
         camera = None
         return False
@@ -383,15 +308,12 @@ def get_frame():
         with camera_lock:
             if camera is None:
                 return None
-            
             frame = camera.capture_array()
-            # Handle different frame formats
-            if frame.shape[2] == 4:  # XRGB8888 format (4 channels)
-                frame = frame[:, :, :3]  # Take first 3 channels (RGB)
+            if frame.shape[2] == 4:
+                frame = frame[:, :, :3]
             elif len(frame.shape) != 3 or frame.shape[2] != 3:
-                if len(frame.shape) == 2:  # Grayscale
+                if len(frame.shape) == 2:
                     frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
-            # picamera2 returns RGB, MediaPipe expects RGB
             return frame
     except Exception as e:
         print(f"Error capturing frame: {e}")
@@ -402,10 +324,7 @@ def process_frame(frame):
     if frame is None:
         return None, None
     
-    # MediaPipe processes RGB images
     results = pose.process(frame)
-    
-    # Draw pose landmarks on the frame
     annotated_frame = frame.copy()
     if results.pose_landmarks:
         mp_drawing.draw_landmarks(
@@ -415,10 +334,7 @@ def process_frame(frame):
             mp_drawing.DrawingSpec(color=(255, 255, 255), thickness=2, circle_radius=2),
             mp_drawing.DrawingSpec(color=(0, 0, 0), thickness=2)
         )
-    
-    # Convert back to BGR for OpenCV display
     annotated_frame = cv2.cvtColor(annotated_frame, cv2.COLOR_RGB2BGR)
-    
     return annotated_frame, results
 
 def save_pose_data(results, timestamp):
@@ -442,12 +358,10 @@ def video_capture_worker():
     """Worker thread for continuous video capture and processing"""
     global current_frame, is_recording, pose_data, output_file
     
-    target_fps = 30
-    frame_interval = 1.0 / target_fps  # Time per frame in seconds
+    frame_interval = 1.0 / 30
     
     while True:
         loop_start = time.time()
-        
         frame = get_frame()
         if frame is not None:
             timestamp = time.time()
@@ -456,11 +370,9 @@ def video_capture_worker():
             with frame_lock:
                 current_frame = annotated_frame
             
-            # Save pose data if recording
             if is_recording and output_file and results.pose_landmarks:
                 save_pose_data(results, timestamp)
         
-        # Calculate elapsed time and sleep only if processing was faster than frame interval
         elapsed_time = time.time() - loop_start
         sleep_time = max(0, frame_interval - elapsed_time)
         if sleep_time > 0:
@@ -476,14 +388,10 @@ def generate_frames():
             else:
                 frame = np.zeros((480, 640, 3), dtype=np.uint8)
         
-        # Encode frame as JPEG
         ret, buffer = cv2.imencode('.jpg', frame)
-        if not ret:
-            continue
-        
-        frame_bytes = buffer.tobytes()
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+        if ret:
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
 
 @app.route('/')
 def index():
@@ -528,7 +436,6 @@ def stop_session():
     
     is_recording = False
     
-    # Save pose data to file
     if output_file and pose_data:
         with open(output_file, 'w') as f:
             json.dump({
@@ -541,8 +448,6 @@ def stop_session():
             }, f, indent=2)
         
         saved_file = output_file
-        
-        # Automatically run inference on the saved session
         inference_results = None
         inference_error = None
         if model_interpreter is not None:
@@ -574,27 +479,23 @@ def stop_session():
 def get_status():
     """Get current session status"""
     global is_recording, output_file, camera, current_frame, model_interpreter
-    # Check if camera is working by checking if we're receiving frames
-    camera_initialized = camera is not None
-    camera_working = camera_initialized and current_frame is not None
-    
     return jsonify({
         'is_recording': is_recording,
         'output_file': output_file,
         'frames_recorded': len(pose_data) if pose_data else 0,
-        'camera_initialized': camera_initialized,
-        'camera_working': camera_working,
+        'camera_initialized': camera is not None,
+        'camera_working': camera is not None and current_frame is not None,
         'model_loaded': model_interpreter is not None
     })
 
-@app.route('/run_inference', methods=['POST'])
+@app.route('/run_inference', methods=['POST', 'GET'])
 def run_inference():
     """Run model inference on a specific session file"""
-    data = request.get_json()
-    json_path = data.get('json_path') if data else None
-    
-    if not json_path:
-        # Try to get from query parameter
+    json_path = None
+    if request.method == 'POST':
+        data = request.get_json() or {}
+        json_path = data.get('json_path')
+    else:
         json_path = request.args.get('json_path')
     
     if not json_path:
@@ -606,35 +507,7 @@ def run_inference():
     predictions, error = run_inference_on_session(json_path)
     
     if error:
-        return jsonify({
-            'status': 'error',
-            'message': error
-        }), 500
-    
-    return jsonify({
-        'status': 'success',
-        'predictions': predictions,
-        'count': len(predictions) if predictions else 0
-    })
-
-@app.route('/get_predictions', methods=['GET'])
-def get_predictions():
-    """Get predictions for a session file"""
-    json_path = request.args.get('json_path')
-    
-    if not json_path:
-        return jsonify({'status': 'error', 'message': 'No json_path provided'}), 400
-    
-    if not os.path.exists(json_path):
-        return jsonify({'status': 'error', 'message': f'File not found: {json_path}'}), 404
-    
-    predictions, error = run_inference_on_session(json_path)
-    
-    if error:
-        return jsonify({
-            'status': 'error',
-            'message': error
-        }), 500
+        return jsonify({'status': 'error', 'message': error}), 500
     
     return jsonify({
         'status': 'success',
@@ -670,7 +543,6 @@ def list_sessions():
     })
 
 if __name__ == '__main__':
-    # Load model first
     print("Loading model...")
     if load_model():
         print("✓ Model loaded successfully")
@@ -681,9 +553,7 @@ if __name__ == '__main__':
     if init_camera():
         print("✓ Camera initialized successfully")
         print("Starting web server on http://0.0.0.0:5000")
-        # Start a thread to continuously capture and process frames
-        capture_thread = Thread(target=video_capture_worker, daemon=True)
-        capture_thread.start()
+        Thread(target=video_capture_worker, daemon=True).start()
         try:
             app.run(host='0.0.0.0', port=5000, threaded=True, debug=False)
         finally:
