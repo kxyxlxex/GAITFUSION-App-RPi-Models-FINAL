@@ -171,8 +171,54 @@ The `bool()` conversion ensures we always return a JSON-serializable boolean val
 
 ---
 
+### **4. IMU Data Not Being Properly Downsampled**
+**Problem:**
+The original implementation used **nearest-neighbor matching** instead of proper downsampling. For each video frame (30Hz), it just picked the closest IMU sample by timestamp, discarding 70-75% of IMU data.
+
+**Impact:**
+- ❌ Wasted IMU data (sampling at 50-128Hz but only using 30 samples/sec)
+- ❌ Noisy features (single sample doesn't represent time window)
+- ❌ Doesn't match training methodology (model trained on averaged data)
+
+**Root Cause:**
+The training code (`hybridmodel.cpp`) properly downsamples IMU from 128Hz to 30Hz by **averaging all samples within each time window**, but the inference code was just picking the nearest sample.
+
+**Solution:**
+Added proper `downsample_imu_to_pose_rate()` function that:
+1. Calculates time window for each video frame (e.g., 0.0167s to 0.0500s for frame at 0.0333s)
+2. Collects ALL IMU samples within that window
+3. Averages them to get one representative value per frame
+
+```python
+def downsample_imu_to_pose_rate(imu_data_list, pose_timestamps):
+    """Downsample IMU data to match pose frame rate by averaging"""
+    # For each pose timestamp
+    for pose_ts in pose_timestamps:
+        # Define time window (centered on pose timestamp)
+        window_start = pose_ts - pose_dt / 2
+        window_end = pose_ts + pose_dt / 2
+        
+        # Collect ALL IMU samples in this window
+        window_samples = [sample for sample in imu_data if window_start <= sample.ts < window_end]
+        
+        # Average them (proper downsampling)
+        avg_gyro = np.mean(window_samples, axis=0)
+```
+
+**Benefits:**
+- ✅ Uses 100% of IMU data (was using ~25%)
+- ✅ Reduces sensor noise through averaging
+- ✅ Matches training methodology exactly
+- ✅ More stable and robust features
+
+**Example:**
+- Old: IMU at 100Hz → Pick 30 samples/sec → Discard 70 samples/sec
+- New: IMU at 100Hz → Average 3-4 samples per frame → Use all 100 samples/sec
+
+---
+
 ## Files Modified
-- `tfapp.py` - Fixed threading import, model input handling, and IMU connection status serialization
+- `tfapp.py` - Fixed threading import, model input handling, IMU connection status serialization, and IMU downsampling
 
 ## References
 - Model architecture: `hybridmodel.cpp` lines 208-238

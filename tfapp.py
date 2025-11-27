@@ -253,6 +253,73 @@ def calculate_motion_features(keypoints):
     first_frame = np.zeros_like(keypoints[:, 0:1, :])
     return np.concatenate([first_frame, differences], axis=1)
 
+def downsample_imu_to_pose_rate(imu_data_list, pose_timestamps):
+    """Downsample IMU data to match pose frame rate by averaging
+    
+    IMU typically samples at 50-128Hz, but pose is at 30Hz.
+    For each pose frame, we average all IMU samples within that frame's time window.
+    
+    Args:
+        imu_data_list: List of IMU data dicts with 'timestamp' and 'gyro' fields
+        pose_timestamps: Array of pose frame timestamps (30Hz)
+    
+    Returns:
+        np.array of shape (n_frames, 3) with averaged gyroscope values
+    """
+    if not imu_data_list or len(pose_timestamps) == 0:
+        return np.zeros((len(pose_timestamps), 3), dtype=np.float32)
+    
+    # Sort IMU data by timestamp
+    imu_sorted = sorted(imu_data_list, key=lambda x: x.get('timestamp', 0))
+    
+    # Calculate time step between pose frames
+    if len(pose_timestamps) > 1:
+        pose_dt = np.mean(np.diff(pose_timestamps))
+    else:
+        pose_dt = 1.0 / 30.0  # Default to 30Hz
+    
+    downsampled = []
+    
+    for i, pose_ts in enumerate(pose_timestamps):
+        # Define time window for this pose frame
+        # Window is centered on the pose timestamp
+        window_start = pose_ts - pose_dt / 2
+        window_end = pose_ts + pose_dt / 2
+        
+        # Collect all IMU samples within this window
+        window_samples = []
+        for imu_sample in imu_sorted:
+            imu_ts = imu_sample.get('timestamp', 0)
+            if window_start <= imu_ts < window_end:
+                gyro = imu_sample.get('gyro', {})
+                window_samples.append([
+                    gyro.get('x', 0.0),
+                    gyro.get('y', 0.0),
+                    gyro.get('z', 0.0)
+                ])
+        
+        # Average all samples in the window (or use zeros if no samples)
+        if window_samples:
+            avg_gyro = np.mean(window_samples, axis=0)
+            downsampled.append(avg_gyro)
+        else:
+            # No IMU data in this window - use nearest neighbor or zeros
+            min_diff = float('inf')
+            nearest_gyro = [0.0, 0.0, 0.0]
+            for imu_sample in imu_sorted:
+                diff = abs(imu_sample.get('timestamp', 0) - pose_ts)
+                if diff < min_diff:
+                    min_diff = diff
+                    gyro = imu_sample.get('gyro', {})
+                    nearest_gyro = [
+                        gyro.get('x', 0.0),
+                        gyro.get('y', 0.0),
+                        gyro.get('z', 0.0)
+                    ]
+            downsampled.append(nearest_gyro)
+    
+    return np.array(downsampled, dtype=np.float32)
+
 def process_pose_json_for_inference(json_path):
     """Load and process pose + IMU JSON file for hybrid model inference
     
@@ -268,16 +335,9 @@ def process_pose_json_for_inference(json_path):
         return None, None, None
     
     keypoints_list = []
-    imu_list = []
     timestamps = []
     
-    # Create IMU lookup by timestamp for synchronization
-    imu_lookup = {}
-    for imu_frame in imu_data_list:
-        ts = imu_frame.get('timestamp', 0)
-        gyro = imu_frame.get('gyro', {})
-        imu_lookup[ts] = [gyro.get('x', 0.0), gyro.get('y', 0.0), gyro.get('z', 0.0)]
-    
+    # Extract pose keypoints and timestamps
     for frame_data in pose_data_list:
         landmarks = frame_data.get('landmarks', [])
         if len(landmarks) < 17:
@@ -291,28 +351,18 @@ def process_pose_json_for_inference(json_path):
             else:
                 frame_kp.extend([0.0, 0.0])
         
-        timestamp = frame_data.get('timestamp', 0)
-        
-        # Find matching IMU data (closest timestamp within 0.1 second)
-        imu_features = [0.0, 0.0, 0.0]  # Default if no IMU data
-        if imu_lookup:
-            min_diff = float('inf')
-            for imu_ts, imu_vals in imu_lookup.items():
-                diff = abs(imu_ts - timestamp)
-                if diff < min_diff and diff < 0.1:
-                    min_diff = diff
-                    imu_features = imu_vals
-        
         keypoints_list.append(frame_kp)
-        imu_list.append(imu_features)
-        timestamps.append(timestamp)
+        timestamps.append(frame_data.get('timestamp', 0))
     
     if len(keypoints_list) < WINDOW_PTS:
         return None, None, None
     
     keypoints = np.array(keypoints_list, dtype=np.float32)
-    imu_features = np.array(imu_list, dtype=np.float32)
     timestamps = np.array(timestamps)
+    
+    # Downsample IMU data to match pose frame rate (proper averaging)
+    print(f"Downsampling IMU data: {len(imu_data_list)} samples → {len(timestamps)} frames")
+    imu_features = downsample_imu_to_pose_rate(imu_data_list, timestamps)
     
     # Process pose features
     # Shape: (1, n_frames, 8) - 8 features = 4 keypoints × 2 coords
