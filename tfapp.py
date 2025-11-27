@@ -922,12 +922,31 @@ def stop_session():
                 print(f"Error stopping video recording: {e}")
                 video_writer = None
     
-    # Save IMU data to separate file
+    # Save RAW IMU data to separate file (pre-downsampling)
+    # This is the full-rate IMU data (125Hz) before it's downsampled to match video frame rate (30Hz)
     if imu_file and imu_buffer_copy:
         try:
+            # Calculate actual sample rate
+            if len(imu_buffer_copy) >= 2:
+                duration = imu_buffer_copy[-1]['timestamp'] - imu_buffer_copy[0]['timestamp']
+                sample_rate = len(imu_buffer_copy) / duration if duration > 0 else 0
+            else:
+                sample_rate = 0
+            
+            # Save with metadata
+            imu_export = {
+                'metadata': {
+                    'sample_count': len(imu_buffer_copy),
+                    'sample_rate_hz': round(sample_rate, 2),
+                    'is_raw_data': True,
+                    'note': 'This is raw IMU data before downsampling to video frame rate'
+                },
+                'imu_data': imu_buffer_copy
+            }
+            
             with open(imu_file, 'w') as f:
-                json.dump({'imu_data': imu_buffer_copy}, f, indent=2)
-            print(f"✓ IMU data saved: {imu_file} ({len(imu_buffer_copy)} samples)")
+                json.dump(imu_export, f, indent=2)
+            print(f"✓ Raw IMU data saved: {imu_file} ({len(imu_buffer_copy)} samples @ {sample_rate:.1f}Hz)")
         except Exception as e:
             print(f"Error saving IMU data: {e}")
     
@@ -1135,12 +1154,22 @@ def connect_imu():
                 # Configure IMU output rate to 125Hz (closest to 128Hz training data)
                 # WiT Motion supports: 50, 100, 125, 200 Hz (not 128Hz exactly)
                 # 125Hz is only 2.3% different from 128Hz training data
-                print("Configuring IMU output rate to 125Hz...")
+                print("\n" + "="*60)
+                print("🔧 Configuring IMU output rate...")
+                print("="*60)
                 rate_success = await imu_device.set_output_rate(125)
+                print("="*60 + "\n")
+                
                 if rate_success:
-                    return {'status': 'success', 'message': 'Connected and configured to 125Hz (closest to 128Hz)'}
+                    return {
+                        'status': 'success', 
+                        'message': 'Connected! Configured to 125Hz. PLEASE DISCONNECT AND RECONNECT to apply changes.'
+                    }
                 else:
-                    return {'status': 'success', 'message': 'Connected (rate config failed - using default ~50Hz)'}
+                    return {
+                        'status': 'warning', 
+                        'message': 'Connected but rate config may have failed. Try disconnecting and reconnecting.'
+                    }
             else:
                 return {'status': 'error', 'message': 'Device not found'}
         except Exception as e:

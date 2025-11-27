@@ -289,7 +289,7 @@ class IMUDevice:
               Higher rates drain battery faster but provide better data for FoG detection
         """
         if not self.client or not self.is_connected:
-            print("Cannot set rate: not connected")
+            print("⚠️  Cannot set rate: not connected")
             return False
         
         # Map Hz to register value
@@ -300,29 +300,37 @@ class IMUDevice:
         
         rate_value = rate_map.get(rate_hz)
         if rate_value is None:
-            print(f"Invalid rate {rate_hz}Hz. Valid rates: {list(rate_map.keys())}")
+            print(f"⚠️  Invalid rate {rate_hz}Hz. Valid rates: {list(rate_map.keys())}")
             return False
         
         try:
+            print(f"📡 Configuring IMU to {rate_hz}Hz...")
+            
             # Unlock configuration (required before writing)
+            print("  1. Unlocking configuration...")
             unlock_cmd = bytes([0xFF, 0xAA, 0x69, 0x88, 0xB5])
             await self.client.write_gatt_char(self.write_characteristic.uuid, unlock_cmd)
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.2)
             
             # Set output rate (register 0x03)
+            print(f"  2. Setting rate to {rate_hz}Hz (value={rate_value})...")
             rate_cmd = bytes([0xFF, 0xAA, 0x03, rate_value, 0x00])
             await self.client.write_gatt_char(self.write_characteristic.uuid, rate_cmd)
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.2)
             
             # Save configuration
+            print("  3. Saving configuration...")
             save_cmd = bytes([0xFF, 0xAA, 0x00, 0x00, 0x00])
             await self.client.write_gatt_char(self.write_characteristic.uuid, save_cmd)
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.5)  # Give it time to save and apply
             
-            print(f"✓ IMU output rate set to {rate_hz}Hz")
+            print(f"✅ IMU configured to {rate_hz}Hz")
+            print(f"⚠️  NOTE: You may need to DISCONNECT and RECONNECT for changes to take full effect")
             return True
             
         except Exception as e:
-            print(f"Error setting output rate: {e}")
+            print(f"❌ Error setting output rate: {e}")
+            import traceback
+            traceback.print_exc()
             return False
 
