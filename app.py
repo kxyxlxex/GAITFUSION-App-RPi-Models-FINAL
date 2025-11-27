@@ -646,6 +646,16 @@ def process_video_background(vid_file, out_file):
                 if error:
                     print(f"Inference error: {error}")
                 elif predictions:
+                    # Calculate probability statistics
+                    probabilities = [p['probability'] for p in predictions]
+                    min_prob = float(np.min(probabilities))
+                    max_prob = float(np.max(probabilities))
+                    mean_prob = float(np.mean(probabilities))
+                    count_above_05 = sum(1 for p in probabilities if p > 0.5)
+                    count_above_075 = sum(1 for p in probabilities if p > PREDICTION_THRESHOLD)
+                    pct_above_05 = round(count_above_05 / len(probabilities) * 100, 2) if probabilities else 0
+                    pct_above_075 = round(count_above_075 / len(probabilities) * 100, 2) if probabilities else 0
+                    
                     # Create a lookup dict from timestamp to prediction
                     pred_lookup = {p['timestamp']: p['prediction'] for p in predictions}
                     
@@ -668,14 +678,27 @@ def process_video_background(vid_file, out_file):
                         if frame.get('FoG') == 1:
                             fog_count += 1
                     
-                    # Update session info
+                    # Update session info with inference results and probability statistics
                     session_data['session_info']['inference_complete'] = True
                     session_data['session_info']['inference_timestamp'] = time.time()
                     session_data['session_info']['fog_frames'] = fog_count
                     session_data['session_info']['fog_percentage'] = round(fog_count / frames_count * 100, 2) if frames_count > 0 else 0
+                    session_data['session_info']['probability_stats'] = {
+                        'min': min_prob,
+                        'max': max_prob,
+                        'mean': mean_prob,
+                        'count_above_0.5': count_above_05,
+                        'count_above_0.75': count_above_075,
+                        'percentage_above_0.5': pct_above_05,
+                        'percentage_above_0.75': pct_above_075
+                    }
                     inference_success = True
                     processing_status = "FoG model inference finished!"
                     print(f"✓ Inference complete! FoG detected in {fog_count}/{frames_count} frames ({session_data['session_info']['fog_percentage']}%)")
+                    print(f"  Probability Stats:")
+                    print(f"    Min: {min_prob:.4f}, Max: {max_prob:.4f}, Mean: {mean_prob:.4f}")
+                    print(f"    Above 0.5: {count_above_05}/{len(probabilities)} ({pct_above_05}%)")
+                    print(f"    Above 0.75: {count_above_075}/{len(probabilities)} ({pct_above_075}%)")
             except Exception as e:
                 print(f"Inference failed: {e}")
                 processing_status = "FoG model inference failed!"
@@ -697,7 +720,8 @@ def process_video_background(vid_file, out_file):
             'video_file': vid_file,
             'frames_recorded': frames_count,
             'fog_frames': fog_count if inference_success else None,
-            'fog_percentage': session_data['session_info'].get('fog_percentage') if inference_success else None
+            'fog_percentage': session_data['session_info'].get('fog_percentage') if inference_success else None,
+            'probability_stats': session_data['session_info'].get('probability_stats') if inference_success else None
         }
         is_processing = False
         
@@ -810,6 +834,16 @@ def run_inference():
     if error:
         return jsonify({'status': 'error', 'message': error}), 500
     
+    # Calculate probability statistics
+    probabilities = [p['probability'] for p in predictions]
+    min_prob = float(np.min(probabilities))
+    max_prob = float(np.max(probabilities))
+    mean_prob = float(np.mean(probabilities))
+    count_above_05 = sum(1 for p in probabilities if p > 0.5)
+    count_above_075 = sum(1 for p in probabilities if p > PREDICTION_THRESHOLD)
+    pct_above_05 = round(count_above_05 / len(probabilities) * 100, 2) if probabilities else 0
+    pct_above_075 = round(count_above_075 / len(probabilities) * 100, 2) if probabilities else 0
+    
     # Load the existing file and add FoG predictions
     with open(json_path, 'r') as f:
         session_data = json.load(f)
@@ -835,11 +869,20 @@ def run_inference():
         if frame.get('FoG') == 1:
             fog_count += 1
     
-    # Update session info
+    # Update session info with inference results and probability statistics
     session_data['session_info']['inference_complete'] = True
     session_data['session_info']['inference_timestamp'] = time.time()
     session_data['session_info']['fog_frames'] = fog_count
     session_data['session_info']['fog_percentage'] = round(fog_count / len(pose_data) * 100, 2) if pose_data else 0
+    session_data['session_info']['probability_stats'] = {
+        'min': min_prob,
+        'max': max_prob,
+        'mean': mean_prob,
+        'count_above_0.5': count_above_05,
+        'count_above_0.75': count_above_075,
+        'percentage_above_0.5': pct_above_05,
+        'percentage_above_0.75': pct_above_075
+    }
     session_data['pose_data'] = pose_data
     
     # Save updated file
@@ -847,11 +890,16 @@ def run_inference():
         json.dump(session_data, f, indent=2)
     
     print(f"✓ Inference complete! FoG detected in {fog_count}/{len(pose_data)} frames ({session_data['session_info']['fog_percentage']}%)")
+    print(f"  Probability Stats:")
+    print(f"    Min: {min_prob:.4f}, Max: {max_prob:.4f}, Mean: {mean_prob:.4f}")
+    print(f"    Above 0.5: {count_above_05}/{len(probabilities)} ({pct_above_05}%)")
+    print(f"    Above 0.75: {count_above_075}/{len(probabilities)} ({pct_above_075}%)")
     
     return jsonify({
         'status': 'success',
         'message': 'Inference complete, file updated with FoG predictions',
-        'file': json_path
+        'file': json_path,
+        'probability_stats': session_data['session_info']['probability_stats']
     })
 
 @app.route('/list_sessions', methods=['GET'])
