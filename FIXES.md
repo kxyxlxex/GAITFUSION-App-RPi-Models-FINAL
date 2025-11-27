@@ -136,11 +136,47 @@ Next steps for user:
 
 ---
 
+---
+
+### **3. JSON Serialization Error with IMU Connection Status**
+**Error:**
+```
+TypeError: Object of type _DeprecatedIsConnectedReturn is not JSON serializable
+```
+
+**Root Cause:**
+The bleak library's `BleakClient.is_connected` property returns a `_DeprecatedIsConnectedReturn` object instead of a plain boolean. This object cannot be serialized to JSON by Flask's `jsonify()`.
+
+The error occurred in two endpoints:
+- `/status` (line 924): `'imu_connected': is_imu_connected()`
+- `/api/imu/status` (line 1121): `'connected': is_imu_connected()`
+
+**Solution:**
+Updated `is_imu_connected()` to explicitly convert to boolean:
+
+```python
+# OLD (returns _DeprecatedIsConnectedReturn object)
+def is_imu_connected():
+    return imu_device is not None and imu_device.is_open and imu_device.is_connected
+
+# NEW (returns plain boolean)
+def is_imu_connected():
+    if imu_device is None:
+        return False
+    # Convert to bool to avoid _DeprecatedIsConnectedReturn serialization issues
+    return bool(imu_device.is_open and imu_device.is_connected)
+```
+
+The `bool()` conversion ensures we always return a JSON-serializable boolean value.
+
+---
+
 ## Files Modified
-- `tfapp.py` - Fixed threading import and model input handling
+- `tfapp.py` - Fixed threading import, model input handling, and IMU connection status serialization
 
 ## References
 - Model architecture: `hybridmodel.cpp` lines 208-238
 - IMU features: `['GYR ML [deg/s]', 'GYR AP [deg/s]', 'GYR SI [deg/s]']`
 - Pose features: Lower body keypoints [13, 14, 15, 16] (knees and ankles)
+- Bleak library: `BleakClient.is_connected` returns deprecated object type
 

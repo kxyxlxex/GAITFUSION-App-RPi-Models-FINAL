@@ -126,7 +126,10 @@ def start_loop():
 
 def is_imu_connected():
     """Check if IMU device is connected"""
-    return imu_device is not None and imu_device.is_open and imu_device.is_connected
+    if imu_device is None:
+        return False
+    # Convert to bool to avoid _DeprecatedIsConnectedReturn serialization issues
+    return bool(imu_device.is_open and imu_device.is_connected)
 
 MODEL_PATH = 'fog_hybrid_model.h5'
 WINDOW_PTS = 300
