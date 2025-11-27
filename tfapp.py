@@ -113,6 +113,19 @@ def load_model():
         # Load using h5py to inspect the model first
         import h5py
         
+        # First, check what Keras version was used to save the model
+        with h5py.File(MODEL_PATH, 'r') as f:
+            if 'keras_version' in f.attrs:
+                keras_version = f.attrs['keras_version']
+                if isinstance(keras_version, bytes):
+                    keras_version = keras_version.decode('utf-8')
+                print(f"Model was saved with Keras version: {keras_version}")
+            if 'backend' in f.attrs:
+                backend = f.attrs['backend']
+                if isinstance(backend, bytes):
+                    backend = backend.decode('utf-8')
+                print(f"Model backend: {backend}")
+        
         print("Attempting to load model with compatibility fix...")
         
         # Read the HDF5 file and modify the config on the fly
@@ -154,8 +167,16 @@ def load_model():
                 with h5py.File(tmp_path, 'r+') as tmp_f:
                     tmp_f.attrs['model_config'] = json.dumps(model_config).encode('utf-8')
                 
-                # Load the fixed model
-                model = tf.keras.models.load_model(tmp_path, compile=False)
+                # Load the fixed model with custom objects for DTypePolicy compatibility
+                from tensorflow.keras.mixed_precision import Policy as DTypePolicy
+                custom_objects = {'DTypePolicy': DTypePolicy}
+                
+                try:
+                    model = tf.keras.models.load_model(tmp_path, compile=False, custom_objects=custom_objects)
+                except Exception as e:
+                    print(f"Failed with DTypePolicy custom object: {e}")
+                    # Try without custom objects
+                    model = tf.keras.models.load_model(tmp_path, compile=False)
                 
                 # Clean up temporary file
                 import os as os_module
