@@ -276,4 +276,53 @@ class IMUDevice:
             await self.client.write_gatt_char(self.write_characteristic.uuid, cmd)
         except Exception as e:
             print(f"Error writing register: {e}")
+    
+    async def set_output_rate(self, rate_hz: int = 125):
+        """Set IMU output rate (requires unlock first)
+        
+        Args:
+            rate_hz: Desired output rate in Hz
+                     0.1Hz=1, 0.5Hz=2, 1Hz=3, 2Hz=4, 5Hz=5, 10Hz=6, 
+                     20Hz=7, 50Hz=8, 100Hz=9, 125Hz=10, 200Hz=11
+        
+        Note: 125Hz is closest to 128Hz training data (hardware doesn't support 128Hz exactly)
+              Higher rates drain battery faster but provide better data for FoG detection
+        """
+        if not self.client or not self.is_connected:
+            print("Cannot set rate: not connected")
+            return False
+        
+        # Map Hz to register value
+        rate_map = {
+            1: 3, 2: 4, 5: 5, 10: 6, 20: 7, 
+            50: 8, 100: 9, 125: 10, 200: 11
+        }
+        
+        rate_value = rate_map.get(rate_hz)
+        if rate_value is None:
+            print(f"Invalid rate {rate_hz}Hz. Valid rates: {list(rate_map.keys())}")
+            return False
+        
+        try:
+            # Unlock configuration (required before writing)
+            unlock_cmd = bytes([0xFF, 0xAA, 0x69, 0x88, 0xB5])
+            await self.client.write_gatt_char(self.write_characteristic.uuid, unlock_cmd)
+            await asyncio.sleep(0.1)
+            
+            # Set output rate (register 0x03)
+            rate_cmd = bytes([0xFF, 0xAA, 0x03, rate_value, 0x00])
+            await self.client.write_gatt_char(self.write_characteristic.uuid, rate_cmd)
+            await asyncio.sleep(0.1)
+            
+            # Save configuration
+            save_cmd = bytes([0xFF, 0xAA, 0x00, 0x00, 0x00])
+            await self.client.write_gatt_char(self.write_characteristic.uuid, save_cmd)
+            await asyncio.sleep(0.1)
+            
+            print(f"✓ IMU output rate set to {rate_hz}Hz")
+            return True
+            
+        except Exception as e:
+            print(f"Error setting output rate: {e}")
+            return False
 

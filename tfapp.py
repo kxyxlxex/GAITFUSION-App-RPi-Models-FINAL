@@ -1123,12 +1123,24 @@ def connect_imu():
                 imu_device = IMUDevice("IMU1", ble_device, imu_callback)
                 await imu_device.connect()
                 
+                # Wait for connection to stabilize
                 for attempt in range(10):
                     await asyncio.sleep(0.5)
                     if is_imu_connected():
-                        return {'status': 'success', 'message': 'Connected'}
+                        break
                 
-                return {'status': 'error', 'message': 'Connection timeout'}
+                if not is_imu_connected():
+                    return {'status': 'error', 'message': 'Connection timeout'}
+                
+                # Configure IMU output rate to 125Hz (closest to 128Hz training data)
+                # WiT Motion supports: 50, 100, 125, 200 Hz (not 128Hz exactly)
+                # 125Hz is only 2.3% different from 128Hz training data
+                print("Configuring IMU output rate to 125Hz...")
+                rate_success = await imu_device.set_output_rate(125)
+                if rate_success:
+                    return {'status': 'success', 'message': 'Connected and configured to 125Hz (closest to 128Hz)'}
+                else:
+                    return {'status': 'success', 'message': 'Connected (rate config failed - using default ~50Hz)'}
             else:
                 return {'status': 'error', 'message': 'Device not found'}
         except Exception as e:
