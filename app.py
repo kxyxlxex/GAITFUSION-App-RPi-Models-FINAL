@@ -674,9 +674,11 @@ def process_video_background(vid_file, out_file):
                     session_data['session_info']['fog_frames'] = fog_count
                     session_data['session_info']['fog_percentage'] = round(fog_count / frames_count * 100, 2) if frames_count > 0 else 0
                     inference_success = True
+                    processing_status = "FoG model inference finished!"
                     print(f"✓ Inference complete! FoG detected in {fog_count}/{frames_count} frames ({session_data['session_info']['fog_percentage']}%)")
             except Exception as e:
                 print(f"Inference failed: {e}")
+                processing_status = "FoG model inference failed!"
                 import traceback
                 traceback.print_exc()
         
