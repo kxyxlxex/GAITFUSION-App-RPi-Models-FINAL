@@ -137,7 +137,7 @@ LOWER_BODY_INDICES = [13, 14, 15, 16]
 NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
 NUM_IMU_FEATURES = 3  # 3 gyroscope features (AsX, AsY, AsZ)
 SMOOTHING_WINDOW = 3
-PREDICTION_THRESHOLD = 0.35  # Threshold for binary classification
+PREDICTION_THRESHOLD = 0.25  # Threshold for binary classification
 
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
@@ -835,9 +835,9 @@ def process_video_background(vid_file, out_file, imu_buf):
                     min_prob = float(np.min(probabilities))
                     max_prob = float(np.max(probabilities))
                     mean_prob = float(np.mean(probabilities))
-                    count_above_035 = sum(1 for p in probabilities if p > PREDICTION_THRESHOLD)
+                    count_above_025 = sum(1 for p in probabilities if p > PREDICTION_THRESHOLD)
                     count_above_05 = sum(1 for p in probabilities if p > 0.5)
-                    pct_above_035 = round(count_above_035 / len(probabilities) * 100, 2) if probabilities else 0
+                    pct_above_025 = round(count_above_025 / len(probabilities) * 100, 2) if probabilities else 0
                     pct_above_05 = round(count_above_05 / len(probabilities) * 100, 2) if probabilities else 0
                     
                     # Create a lookup dict from timestamp to prediction
@@ -871,16 +871,16 @@ def process_video_background(vid_file, out_file, imu_buf):
                         'min': min_prob,
                         'max': max_prob,
                         'mean': mean_prob,
-                        'count_above_0.35': count_above_035,
+                        'count_above_0.25': count_above_025,
                         'count_above_0.5': count_above_05,
-                        'percentage_above_0.35': pct_above_035,
+                        'percentage_above_0.25': pct_above_025,
                         'percentage_above_0.5': pct_above_05
                     }
                     inference_success = True
                     print(f"✓ Inference complete! FoG detected in {fog_count}/{frames_count} frames ({session_data['session_info']['fog_percentage']}%)")
                     print(f"  Probability Stats:")
                     print(f"    Min: {min_prob:.4f}, Max: {max_prob:.4f}, Mean: {mean_prob:.4f}")
-                    print(f"    Above 0.35: {count_above_035}/{len(probabilities)} ({pct_above_035}%)")
+                    print(f"    Above 0.25: {count_above_025}/{len(probabilities)} ({pct_above_025}%)")
                     print(f"    Above 0.5: {count_above_05}/{len(probabilities)} ({pct_above_05}%)")
             except Exception as e:
                 print(f"Inference failed: {e}")
@@ -1037,9 +1037,9 @@ def run_inference():
     min_prob = float(np.min(probabilities))
     max_prob = float(np.max(probabilities))
     mean_prob = float(np.mean(probabilities))
-    count_above_035 = sum(1 for p in probabilities if p > PREDICTION_THRESHOLD)
+    count_above_025 = sum(1 for p in probabilities if p > PREDICTION_THRESHOLD)
     count_above_05 = sum(1 for p in probabilities if p > 0.5)
-    pct_above_035 = round(count_above_035 / len(probabilities) * 100, 2) if probabilities else 0
+    pct_above_025 = round(count_above_025 / len(probabilities) * 100, 2) if probabilities else 0
     pct_above_05 = round(count_above_05 / len(probabilities) * 100, 2) if probabilities else 0
     
     # Load the existing file and add FoG predictions
@@ -1076,9 +1076,9 @@ def run_inference():
         'min': min_prob,
         'max': max_prob,
         'mean': mean_prob,
-        'count_above_0.35': count_above_035,
+        'count_above_0.25': count_above_025,
         'count_above_0.5': count_above_05,
-        'percentage_above_0.35': pct_above_035,
+        'percentage_above_0.25': pct_above_025,
         'percentage_above_0.5': pct_above_05
     }
     session_data['pose_data'] = pose_data
@@ -1090,7 +1090,7 @@ def run_inference():
     print(f"✓ Inference complete! FoG detected in {fog_count}/{len(pose_data)} frames ({session_data['session_info']['fog_percentage']}%)")
     print(f"  Probability Stats:")
     print(f"    Min: {min_prob:.4f}, Max: {max_prob:.4f}, Mean: {mean_prob:.4f}")
-    print(f"    Above 0.35: {count_above_035}/{len(probabilities)} ({pct_above_035}%)")
+    print(f"    Above 0.25: {count_above_025}/{len(probabilities)} ({pct_above_025}%)")
     print(f"    Above 0.5: {count_above_05}/{len(probabilities)} ({pct_above_05}%)")
     
     return jsonify({
