@@ -1,13 +1,12 @@
 Flask==3.0.0
 opencv-python==4.8.1.78
 mediapipe==0.10.8
-numpy==1.24.2
+numpy==1.26.4
 picamera2==0.3.12
 tflite-runtime==2.14.0
-tensorflow==2.14.0
-keras==3.8.0
-h5py==3.10.0
+tensorflow==2.18.0
+h5py==3.11.0
 # Note: tflite-runtime is for app.py (TFLite model)
-# tensorflow + keras 3.8.0 is for tfapp.py (full Keras .h5 model saved with Keras 3.8.0)
-# h5py is needed to fix compatibility issues when loading .h5 models
-# Model was saved with Keras 3.8.0, so we install standalone Keras 3.8.0
+# tensorflow 2.18.0 includes Keras 3.x for tfapp.py (model saved with Keras 3.8.0)
+# TensorFlow 2.16+ includes Keras 3.x by default, so no separate keras package needed
+# numpy updated to 1.26.4 for TensorFlow 2.18 compatibility

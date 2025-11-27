@@ -17,14 +17,12 @@ except ImportError:
 
 try:
     import tensorflow as tf
-    # Use standalone Keras 3.x (not tf.keras) for model loading
-    # The model was saved with Keras 3.8.0
-    import keras
+    # TensorFlow 2.16+ includes Keras 3.x by default (tf.keras)
+    # The model was saved with Keras 3.8.0, so we need TF 2.16+
     TF_AVAILABLE = True
-    print(f"Using standalone Keras version: {keras.__version__}")
 except ImportError:
     TF_AVAILABLE = False
-    print("Warning: TensorFlow/Keras not available. Model inference will be disabled.")
+    print("Warning: TensorFlow not available. Model inference will be disabled.")
 
 app = Flask(__name__)
 
@@ -101,14 +99,14 @@ def close_camera():
         camera = None
 
 def load_model():
-    """Load Keras model (.h5) using standalone Keras 3.x"""
+    """Load Keras model (.h5) using TensorFlow's Keras 3.x (tf.keras)"""
     global model
     if not TF_AVAILABLE:
-        print("TensorFlow/Keras not available - model inference disabled")
+        print("TensorFlow not available - model inference disabled")
         return False
     
     print(f"TensorFlow version: {tf.__version__}")
-    print(f"Keras version: {keras.__version__}")
+    print(f"Keras version (tf.keras): {tf.keras.__version__}")
     
     if not os.path.exists(MODEL_PATH):
         print(f"Model file not found: {MODEL_PATH}")
@@ -130,10 +128,10 @@ def load_model():
                     backend = backend.decode('utf-8')
                 print(f"Model backend: {backend}")
         
-        # Use standalone Keras to load the model (not tf.keras)
-        # Keras 3.8.0 should handle models saved with Keras 3.8.0 correctly
-        print("Loading model with standalone Keras...")
-        model = keras.models.load_model(MODEL_PATH, compile=False)
+        # Use tf.keras (Keras 3.x bundled with TensorFlow 2.16+)
+        # This should handle models saved with Keras 3.8.0 correctly
+        print("Loading model with tf.keras (Keras 3.x)...")
+        model = tf.keras.models.load_model(MODEL_PATH, compile=False)
         print(f"Model loaded successfully from {MODEL_PATH}")
         
         print(f"Model input shape: {model.input_shape}")
