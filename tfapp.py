@@ -122,16 +122,23 @@ def load_model():
                 import json
                 model_config = json.loads(f.attrs['model_config'])
                 
-                # Fix the InputLayer config: replace batch_shape with shape
+                # Fix the InputLayer config: InputLayer in newer Keras uses 'input_shape' not 'shape' or 'batch_shape'
                 if 'config' in model_config and 'layers' in model_config['config']:
                     for layer in model_config['config']['layers']:
                         if layer.get('class_name') == 'InputLayer':
                             if 'batch_shape' in layer['config']:
                                 batch_shape = layer['config']['batch_shape']
-                                # Convert batch_shape to shape (remove batch dimension)
-                                layer['config']['shape'] = batch_shape[1:]
-                                del layer['config']['batch_shape']
-                                print(f"Fixed InputLayer config: batch_shape {batch_shape} -> shape {layer['config']['shape']}")
+                                # Remove batch dimension and use 'input_shape' parameter
+                                input_shape = batch_shape[1:]
+                                
+                                # Clear old parameters and set only what InputLayer expects
+                                old_config = layer['config'].copy()
+                                layer['config'] = {
+                                    'name': old_config.get('name', 'input'),
+                                    'dtype': old_config.get('dtype', 'float32'),
+                                    'input_shape': input_shape
+                                }
+                                print(f"Fixed InputLayer config: batch_shape {batch_shape} -> input_shape {input_shape}")
                 
                 # Create a temporary fixed model file
                 import tempfile
