@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Process mp_test*.json files using TensorFlow Lite model on Kaggle.
+Process mp_test*.json files using TensorFlow Keras hybrid model on Kaggle.
 Outputs prediction percentages and generates videos with pose skeletons.
 Red flash indicates positive predictions (FoG detected).
 
 IMPORTANT: Update the following paths for your Kaggle environment:
-- MODEL_PATH: Path to your fog_video_model.tflite file
+- MODEL_PATH: Path to your fog_hybrid_model.h5 file
 - OUTPUT_VIDEO_DIR: Where to save output videos
 - json_pattern: Pattern to find mp_test*.json files
 """
@@ -18,10 +18,11 @@ import cv2
 # TensorFlow for Kaggle (full tensorflow available)
 try:
     import tensorflow as tf
-    tflite = tf.lite
-    TFLITE_AVAILABLE = True
+    TF_AVAILABLE = True
+    print(f"TensorFlow version: {tf.__version__}")
+    print(f"Keras version (tf.keras): {tf.keras.__version__}")
 except ImportError:
-    TFLITE_AVAILABLE = False
+    TF_AVAILABLE = False
     print("Error: TensorFlow not available.")
     exit(1)
 
@@ -42,11 +43,12 @@ POSE_CONNECTIONS = [
     (24, 26), (26, 28), (28, 30), (28, 32),
 ]
 
-# Model configuration (matching app.py)
-MODEL_PATH = '/kaggle/input/process-test-files-kaggle/fog_video_model.tflite'
+# Model configuration (matching tfapp.py - hybrid model)
+MODEL_PATH = '/kaggle/input/process-test-files-kaggle/fog_hybrid_model.h5'
 WINDOW_PTS = 300  # 10 seconds at 30Hz
 LOWER_BODY_INDICES = [13, 14, 15, 16]  # left_knee, right_knee, left_ankle, right_ankle
 NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
+NUM_IMU_FEATURES = 3  # 3 gyroscope features (AsX, AsY, AsZ)
 SMOOTHING_WINDOW = 3
 THRESHOLD = 0.75
 
@@ -80,32 +82,52 @@ def mp_to_vitpose(x_norm, y_norm, camera_w=CAMERA_WIDTH, camera_h=CAMERA_HEIGHT,
     return x_vitpose, y_vitpose
 
 def load_model():
-    """Load TensorFlow Lite model"""
+    """Load Keras hybrid model (.h5) using TensorFlow's Keras"""
+    if not TF_AVAILABLE:
+        print("TensorFlow not available - model inference disabled")
+        return None
+    
     if not os.path.exists(MODEL_PATH):
         print(f"Error: Model file not found: {MODEL_PATH}")
         return None
     
     try:
-        interpreter = tflite.Interpreter(MODEL_PATH)
-        interpreter.allocate_tensors()
-        input_details = interpreter.get_input_details()
-        output_details = interpreter.get_output_details()
+        # Use tf.keras (Keras 3.x bundled with TensorFlow 2.16+)
+        print("Loading hybrid model...")
+        model = tf.keras.models.load_model(MODEL_PATH, compile=False)
+        print(f"Model loaded successfully from {MODEL_PATH}")
         
-        print(f"Model loaded successfully. Expected input shape: {input_details[0]['shape']}")
-        return interpreter, input_details, output_details
+        print(f"Model input shape: {model.input_shape}")
+        print(f"Model output shape: {model.output_shape}")
+        
+        # Run warmup inference with zeros to initialize LSTM state variables
+        # Hybrid model has TWO inputs: [imu_input, pose_input]
+        try:
+            warmup_imu = np.zeros((1, WINDOW_PTS, NUM_IMU_FEATURES), dtype=np.float32)
+            warmup_pose = np.zeros((1, WINDOW_PTS, NUM_KEYPOINTS * 2), dtype=np.float32)
+            _ = model.predict([warmup_imu, warmup_pose], verbose=0)
+            print("Model warmup complete (LSTM state initialized)")
+        except Exception as e:
+            print(f"Warning: Model warmup failed: {e}")
+        
+        return model
     except Exception as e:
         print(f"Error loading model: {e}")
+        import traceback
+        traceback.print_exc()
         return None
 
 def smooth_keypoints(keypoints, window_size=3):
-    """Apply moving average smoothing to keypoints"""
-    # keypoints shape: (1, frames, num_keypoints, 2)
-    # Need to pad along the frames dimension (axis 1)
-    pad_width = ((0, 0), (window_size//2, window_size//2), (0, 0), (0, 0))
-    padded = np.pad(keypoints, pad_width, mode='edge')
+    """Apply moving average smoothing to keypoints
+    
+    Input shape: (batch, frames, features) where features can be NUM_KEYPOINTS * 2 or NUM_IMU_FEATURES
+    Smoothing is applied along the frames dimension (axis 1).
+    """
+    # Pad along the frames dimension for edge handling
+    padded = np.pad(keypoints, ((0,0), (window_size//2, window_size//2), (0,0)), mode='edge')
     smoothed = np.zeros_like(keypoints)
     for i in range(keypoints.shape[1]):
-        smoothed[:, i, :, :] = np.mean(padded[:, i:i+window_size, :, :], axis=1)
+        smoothed[:, i, :] = np.mean(padded[:, i:i+window_size, :], axis=1)
     return smoothed
 
 def smooth_landmarks(landmarks_list, window_size=3):
@@ -124,8 +146,8 @@ def smooth_landmarks(landmarks_list, window_size=3):
             coords[i, j, 0] = lm.get('x', 0.0)
             coords[i, j, 1] = lm.get('y', 0.0)
     
-    # Apply smoothing: reshape to (1, frames, landmarks, 2) for compatibility
-    coords_reshaped = coords.reshape(1, n_frames, n_landmarks, 2)
+    # Apply smoothing: reshape to (1, frames, landmarks*2) for compatibility with new smooth_keypoints
+    coords_reshaped = coords.reshape(1, n_frames, n_landmarks * 2)
     smoothed_coords = smooth_keypoints(coords_reshaped, window_size=window_size)
     smoothed_coords = smoothed_coords.reshape(n_frames, n_landmarks, 2)
     
@@ -153,14 +175,108 @@ def calculate_motion_features(keypoints):
     first_frame = np.zeros_like(keypoints[:, 0:1, :])
     return np.concatenate([first_frame, differences], axis=1)
 
+def downsample_imu_to_pose_rate(imu_data_list, pose_timestamps):
+    """Downsample IMU data to match pose frame rate by averaging
+    
+    IMU typically samples at 50-128Hz, but pose is at 30Hz.
+    For each pose frame, we average all IMU samples within that frame's time window.
+    
+    Args:
+        imu_data_list: List of IMU data dicts with 'timestamp' and 'gyro' fields
+        pose_timestamps: Array of pose frame timestamps (30Hz)
+    
+    Returns:
+        np.array of shape (n_frames, 3) with averaged gyroscope values
+    """
+    if not imu_data_list or len(pose_timestamps) == 0:
+        return np.zeros((len(pose_timestamps), 3), dtype=np.float32)
+    
+    # Sort IMU data by timestamp
+    imu_sorted = sorted(imu_data_list, key=lambda x: x.get('timestamp', 0))
+    
+    # Calculate time step between pose frames
+    if len(pose_timestamps) > 1:
+        pose_dt = np.mean(np.diff(pose_timestamps))
+    else:
+        pose_dt = 1.0 / 30.0  # Default to 30Hz
+    
+    downsampled = []
+    
+    for i, pose_ts in enumerate(pose_timestamps):
+        # Define time window for this pose frame
+        # Window is centered on the pose timestamp
+        window_start = pose_ts - pose_dt / 2
+        window_end = pose_ts + pose_dt / 2
+        
+        # Collect all IMU samples within this window
+        window_samples = []
+        for imu_sample in imu_sorted:
+            imu_ts = imu_sample.get('timestamp', 0)
+            if window_start <= imu_ts < window_end:
+                gyro = imu_sample.get('gyro', {})
+                window_samples.append([
+                    gyro.get('x', 0.0),
+                    gyro.get('y', 0.0),
+                    gyro.get('z', 0.0)
+                ])
+        
+        # Average all samples in the window (or use zeros if no samples)
+        if window_samples:
+            avg_gyro = np.mean(window_samples, axis=0)
+            downsampled.append(avg_gyro)
+        else:
+            # No IMU data in this window - use nearest neighbor or zeros
+            min_diff = float('inf')
+            nearest_gyro = [0.0, 0.0, 0.0]
+            for imu_sample in imu_sorted:
+                diff = abs(imu_sample.get('timestamp', 0) - pose_ts)
+                if diff < min_diff:
+                    min_diff = diff
+                    gyro = imu_sample.get('gyro', {})
+                    nearest_gyro = [
+                        gyro.get('x', 0.0),
+                        gyro.get('y', 0.0),
+                        gyro.get('z', 0.0)
+                    ]
+            downsampled.append(nearest_gyro)
+    
+    return np.array(downsampled, dtype=np.float32)
+
 def process_pose_json_for_inference(json_path):
-    """Load and process pose JSON file for model inference"""
+    """Load and process pose + IMU JSON file for hybrid model inference
+    
+    Returns: (pose_features, imu_features, timestamps, all_landmarks, original_frame_count)
+    """
     with open(json_path, 'r') as f:
         data = json.load(f)
     
     pose_data_list = data.get('pose_data', [])
+    imu_data_list = data.get('imu_data', [])
+    
+    # If no IMU data in main file, try to load from corresponding imu_test*.json
+    if not imu_data_list:
+        # Extract the test number from filename (e.g., mp_test10.json -> 10)
+        basename = os.path.basename(json_path)
+        if basename.startswith('mp_test') and basename.endswith('.json'):
+            test_num = basename.replace('mp_test', '').replace('.json', '')
+            imu_json_path = json_path.replace(basename, f'imu_test{test_num}.json')
+            
+            if os.path.exists(imu_json_path):
+                print(f"  Loading IMU data from: {os.path.basename(imu_json_path)}")
+                try:
+                    with open(imu_json_path, 'r') as imu_f:
+                        imu_data = json.load(imu_f)
+                        imu_data_list = imu_data.get('imu_data', [])
+                        print(f"  Loaded {len(imu_data_list)} IMU samples from separate file")
+                except Exception as e:
+                    print(f"  Warning: Failed to load IMU file: {e}")
+                    imu_data_list = []
+            else:
+                print(f"  Warning: No IMU data found in main file or {os.path.basename(imu_json_path)}")
+                print(f"  Using zero-filled IMU data (pose-only mode)")
+    
     if not pose_data_list:
-        return None, None, None, f"No pose_data found in JSON. Keys: {list(data.keys())}"
+        return None, None, None, None, None, f"No pose_data found in JSON. Keys: {list(data.keys())}"
     
     # Extract keypoints 13, 14, 15, 16 (left_knee, right_knee, left_ankle, right_ankle)
     keypoints_list = []
@@ -202,36 +318,20 @@ def process_pose_json_for_inference(json_path):
     # Track original frame count before padding
     original_frame_count = len(keypoints_list)
     
-    # Pad with the last real frame if we have fewer than WINDOW_PTS frames
-    n_frames = len(keypoints_list)
-    if n_frames < WINDOW_PTS:
-        padding_needed = WINDOW_PTS - n_frames
-        if n_frames > 0:
-            # Get the last real frame's data
-            last_keypoint = keypoints_list[-1]
-            last_timestamp = timestamps[-1]
-            last_landmarks = all_landmarks[-1]
-            
-            # Pad by repeating the last frame
-            keypoints_list.extend([last_keypoint] * padding_needed)
-            timestamps.extend([last_timestamp] * padding_needed)
-            all_landmarks.extend([last_landmarks] * padding_needed)
-            print(f"  Padded {padding_needed} frames with last frame (had {n_frames} frames, need {WINDOW_PTS})")
-        else:
-            # No frames at all - pad with zeros as fallback
-            zero_keypoint = [0.0] * (NUM_KEYPOINTS * 2)
-            keypoints_list.extend([zero_keypoint] * padding_needed)
-            timestamps.extend([0.0] * padding_needed)
-            empty_landmarks = [{'x': 0.0, 'y': 0.0, 'z': 0.0, 'visibility': 0.0}] * 33
-            all_landmarks.extend([empty_landmarks] * padding_needed)
-            print(f"  Padded {padding_needed} frames with zeros (no frames available)")
+    if len(keypoints_list) < WINDOW_PTS:
+        return None, None, None, None, None, f"Insufficient frames: {len(keypoints_list)} < {WINDOW_PTS} required"
     
     # Convert to numpy array: (frames, 8) where 8 = 4 keypoints * 2 coordinates
     keypoints = np.array(keypoints_list, dtype=np.float32)
     timestamps = np.array(timestamps)
     
-    # Apply smoothing
-    keypoints_reshaped = keypoints.reshape(1, len(keypoints), NUM_KEYPOINTS, 2)
+    # Downsample IMU data to match pose frame rate (proper averaging)
+    print(f"  Downsampling IMU data: {len(imu_data_list)} samples → {len(timestamps)} frames")
+    imu_features = downsample_imu_to_pose_rate(imu_data_list, timestamps)
+    
+    # Process pose features
+    # Shape: (1, n_frames, 8) - 8 features = 4 keypoints × 2 coords
+    keypoints_reshaped = keypoints.reshape(1, len(keypoints), NUM_KEYPOINTS * 2)
     keypoints_smoothed = smooth_keypoints(keypoints_reshaped, window_size=SMOOTHING_WINDOW)
     keypoints_processed = keypoints_smoothed.reshape(len(keypoints), NUM_KEYPOINTS * 2)
     
@@ -239,10 +339,15 @@ def process_pose_json_for_inference(json_path):
     keypoints_motion = calculate_motion_features(keypoints_processed.reshape(1, len(keypoints_processed), NUM_KEYPOINTS * 2))
     keypoints_motion = keypoints_motion.reshape(len(keypoints_processed), NUM_KEYPOINTS * 2)
     
+    # Process IMU features (smooth IMU data)
+    imu_reshaped = imu_features.reshape(1, len(imu_features), NUM_IMU_FEATURES)
+    imu_smoothed = smooth_keypoints(imu_reshaped, window_size=SMOOTHING_WINDOW)
+    imu_processed = imu_smoothed.reshape(len(imu_features), NUM_IMU_FEATURES)
+    
     # Apply smoothing to all landmarks for video visualization
     all_landmarks_smoothed = smooth_landmarks(all_landmarks, window_size=SMOOTHING_WINDOW)
     
-    return keypoints_motion, timestamps, all_landmarks_smoothed, original_frame_count
+    return keypoints_motion, imu_processed, timestamps, all_landmarks_smoothed, original_frame_count
 
 def draw_pose_skeleton(frame, landmarks, is_positive=False):
     """Draw pose skeleton on a white background frame using scaled coordinates"""
@@ -290,46 +395,46 @@ def draw_pose_skeleton(frame, landmarks, is_positive=False):
     
     return frame
 
-def run_inference_on_file(interpreter, input_details, output_details, json_path):
-    """Run model inference on a JSON file and return predictions with landmarks"""
+def run_inference_on_file(model, json_path):
+    """Run hybrid model inference on a JSON file and return predictions with landmarks and stats"""
     # Process the JSON file
     result = process_pose_json_for_inference(json_path)
     if result[0] is None:
-        error_msg = result[3] if len(result) > 3 and isinstance(result[3], str) else "Insufficient data or processing error"
-        return None, None, error_msg
+        error_msg = result[5] if len(result) > 5 and isinstance(result[5], str) else "Insufficient data or processing error"
+        return None, None, None, error_msg
     
-    keypoints, timestamps, all_landmarks, original_frame_count = result
+    pose_features, imu_features, timestamps, all_landmarks, original_frame_count = result
     
-    # Create sliding windows of WINDOW_PTS frames (no overlap, matching app.py)
+    # Create sliding windows of WINDOW_PTS frames (no overlap, matching tfapp.py)
     predictions = []
     
-    n_frames = len(keypoints)
-    # After padding, we should have at least WINDOW_PTS frames
+    n_frames = len(pose_features)
     # Calculate number of windows (no overlap, 10 seconds each)
-    # If there's a remainder, don't predict on the last stretch - just stop
-    n_windows = n_frames // WINDOW_PTS
+    n_windows = (n_frames - WINDOW_PTS) // WINDOW_PTS + 1
     
-    if n_windows == 0:
-        return None, None, f"Insufficient frames after padding: {n_frames} < {WINDOW_PTS} required"
+    if n_frames < WINDOW_PTS:
+        return None, None, None, f"Insufficient frames: {n_frames} < {WINDOW_PTS} required"
     
     for w in range(n_windows):
         start_idx = w * WINDOW_PTS
         end_idx = (w + 1) * WINDOW_PTS
         
-        # Skip if this window would go beyond available frames
         if end_idx > n_frames:
+            start_idx = n_frames - WINDOW_PTS
+            end_idx = n_frames
+        
+        if start_idx < 0:
             break
         
-        window_data = keypoints[start_idx:end_idx]
+        # Prepare TWO separate inputs for the hybrid model
+        # IMU input: shape (1, WINDOW_PTS, 3)
+        imu_window = imu_features[start_idx:end_idx].reshape(1, WINDOW_PTS, NUM_IMU_FEATURES).astype(np.float32)
+        # Pose input: shape (1, WINDOW_PTS, 8)
+        pose_window = pose_features[start_idx:end_idx].reshape(1, WINDOW_PTS, NUM_KEYPOINTS * 2).astype(np.float32)
         
-        # Ensure correct shape: (1, 300, 8)
-        window_input = window_data.reshape(1, WINDOW_PTS, NUM_KEYPOINTS * 2).astype(np.float32)
-        
-        # Run inference
+        # Run inference with TWO inputs: [imu_input, pose_input]
         try:
-            interpreter.set_tensor(input_details[0]['index'], window_input)
-            interpreter.invoke()
-            prediction = interpreter.get_tensor(output_details[0]['index'])
+            prediction = model.predict([imu_window, pose_window], verbose=0)
             
             # Model output shape: (batch, timesteps, 1) or (batch, 1)
             if len(prediction.shape) == 3:
@@ -348,13 +453,9 @@ def run_inference_on_file(interpreter, input_details, output_details, json_path)
                 pred_values = np.full(WINDOW_PTS, float(prediction))
             
             # Store prediction for each frame in the window
-            # Only store predictions for actual (non-padded) frames
             window_timestamps = timestamps[start_idx:end_idx]
             for i, ts in enumerate(window_timestamps):
                 frame_idx = start_idx + i
-                # Only include actual frames (not padded ones)
-                if frame_idx >= original_frame_count:
-                    continue
                 
                 prob = float(pred_values[i])
                 # Use threshold of 0.75 (optimal from training)
@@ -367,7 +468,7 @@ def run_inference_on_file(interpreter, input_details, output_details, json_path)
                     'frame_index': frame_idx
                 })
         except Exception as e:
-            print(f"Error during inference: {e}")
+            print(f"  Error during inference on window {w}: {e}")
             import traceback
             traceback.print_exc()
             continue
@@ -375,7 +476,22 @@ def run_inference_on_file(interpreter, input_details, output_details, json_path)
     # Sort by timestamp
     predictions.sort(key=lambda x: x['timestamp'])
     
-    return predictions, all_landmarks, None
+    # Calculate probability statistics
+    if predictions:
+        probabilities = [p['probability'] for p in predictions]
+        prob_stats = {
+            'min': float(np.min(probabilities)),
+            'max': float(np.max(probabilities)),
+            'mean': float(np.mean(probabilities)),
+            'count_above_0.5': sum(1 for p in probabilities if p > 0.5),
+            'count_above_0.75': sum(1 for p in probabilities if p > THRESHOLD),
+            'percentage_above_0.5': round(sum(1 for p in probabilities if p > 0.5) / len(probabilities) * 100, 2),
+            'percentage_above_0.75': round(sum(1 for p in probabilities if p > THRESHOLD) / len(probabilities) * 100, 2)
+        }
+    else:
+        prob_stats = None
+    
+    return predictions, all_landmarks, prob_stats, None
 
 def create_video(predictions, all_landmarks, output_path):
     """Create video with pose skeletons and red flash for positive predictions"""
@@ -427,18 +543,18 @@ def main():
     os.makedirs(OUTPUT_VIDEO_DIR, exist_ok=True)
     
     # Load model
-    print("Loading model...")
-    model_result = load_model()
-    if model_result is None:
+    print("Loading hybrid model...")
+    model = load_model()
+    if model is None:
         print("Failed to load model. Exiting.")
         return
     
-    interpreter, input_details, output_details = model_result
-    
-    # Find mp_test2, 3, 4, 5, 6, 7.json files
+    # Find mp_test*.json files
     dataset_path = '/kaggle/input/process-test-files-kaggle'
     test_files = []
-    for num in [2, 3, 4, 5, 6, 7]:
+    
+    # Check for mp_test2-15.json files
+    for num in range(2, 16):
         json_file = os.path.join(dataset_path, f'mp_test{num}.json')
         if os.path.exists(json_file):
             test_files.append(json_file)
@@ -446,59 +562,71 @@ def main():
             print(f"Warning: {json_file} not found")
     
     if not test_files:
-        print("No mp_test*.json files found (2, 3, 4, 5, 6, 7).")
+        print("No mp_test*.json files found.")
         return
     
     print(f"\nFound {len(test_files)} test file(s).\n")
-    print("=" * 70)
-    print(f"{'File':<20} {'Total Frames':<15} {'Positives':<12} {'Percentage':<12}")
-    print("=" * 70)
+    print("=" * 100)
+    print(f"{'File':<20} {'Total':<10} {'Positives':<10} {'%':<8} {'Min Prob':<10} {'Max Prob':<10} {'Mean Prob':<10}")
+    print("=" * 100)
     
     results = []
     
     for json_file in test_files:
-        predictions, all_landmarks, error = run_inference_on_file(interpreter, input_details, output_details, json_file)
+        basename = os.path.basename(json_file)
+        print(f"\nProcessing {basename}...")
+        
+        predictions, all_landmarks, prob_stats, error = run_inference_on_file(model, json_file)
         
         if error:
-            print(f"{json_file:<20} ERROR: {error}")
+            print(f"  ERROR: {error}")
             results.append({
-                'file': json_file,
+                'file': basename,
                 'error': error
             })
+            print(f"{basename:<20} ERROR")
             continue
         
         percentage, positives, total = calculate_percentage(predictions)
         
-        # Debug: show probability statistics
-        if predictions:
-            probs = [p['probability'] for p in predictions]
-            print(f"  Probability stats: min={min(probs):.3f}, max={max(probs):.3f}, mean={np.mean(probs):.3f}")
-        
         results.append({
-            'file': json_file,
+            'file': basename,
             'percentage': percentage,
             'positives': positives,
-            'total': total
+            'total': total,
+            'prob_stats': prob_stats
         })
         
-        print(f"{json_file:<20} {total:<15} {positives:<12} {percentage:>10.2f}%")
+        # Print results with probability statistics
+        if prob_stats:
+            print(f"{basename:<20} {total:<10} {positives:<10} {percentage:>6.2f}% {prob_stats['min']:>9.4f} {prob_stats['max']:>9.4f} {prob_stats['mean']:>9.4f}")
+            print(f"  Probability Stats:")
+            print(f"    Above 0.5: {prob_stats['count_above_0.5']}/{total} ({prob_stats['percentage_above_0.5']}%)")
+            print(f"    Above 0.75: {prob_stats['count_above_0.75']}/{total} ({prob_stats['percentage_above_0.75']}%)")
+        else:
+            print(f"{basename:<20} {total:<10} {positives:<10} {percentage:>6.2f}%")
         
         # Create video
-        video_filename = os.path.basename(json_file).replace('.json', '_predictions.mp4')
+        video_filename = basename.replace('.json', '_predictions.mp4')
         video_path = os.path.join(OUTPUT_VIDEO_DIR, video_filename)
         
         print(f"  Creating video: {video_filename}...")
         create_video(predictions, all_landmarks, video_path)
     
-    print("=" * 70)
+    print("=" * 100)
     print("\nSummary:")
-    print("-" * 70)
+    print("-" * 100)
     
     for result in results:
         if 'error' in result:
             print(f"{result['file']:<20} ERROR: {result['error']}")
         else:
-            print(f"{result['file']:<20} {result['percentage']:>10.2f}% positive ({result['positives']}/{result['total']} frames)")
+            stats = result['prob_stats']
+            if stats:
+                print(f"{result['file']:<20} {result['percentage']:>6.2f}% positive ({result['positives']}/{result['total']}) | " +
+                      f"Prob: min={stats['min']:.4f}, max={stats['max']:.4f}, mean={stats['mean']:.4f}")
+            else:
+                print(f"{result['file']:<20} {result['percentage']:>6.2f}% positive ({result['positives']}/{result['total']})")
     
     # Calculate overall statistics if all succeeded
     successful_results = [r for r in results if 'error' not in r]
@@ -507,9 +635,9 @@ def main():
         total_all_positives = sum(r['positives'] for r in successful_results)
         overall_percentage = (total_all_positives / total_all_frames) * 100.0 if total_all_frames > 0 else 0.0
         
-        print("-" * 70)
-        print(f"{'OVERALL':<20} {total_all_frames:<15} {total_all_positives:<12} {overall_percentage:>10.2f}%")
-        print("=" * 70)
+        print("-" * 100)
+        print(f"{'OVERALL':<20} {overall_percentage:>6.2f}% positive ({total_all_positives}/{total_all_frames} frames)")
+        print("=" * 100)
     
     print(f"\nVideos saved to: {OUTPUT_VIDEO_DIR}")
 
