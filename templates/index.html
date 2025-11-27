@@ -224,13 +224,18 @@
 <body>
     <div class="container">
         <div class="header">
-            <h1>🎥 Pi Fog</h1>
-            <p>Raspberry Pi Camera with MediaPipe Pose Estimation</p>
+            <h1>🎥 Pi Fog - Hybrid Model</h1>
+            <p>Raspberry Pi Camera + IMU with MediaPipe Pose + FoG Detection</p>
         </div>
 
         <div class="content">
             <div class="video-container">
                 <img id="videoStream" src="{{ url_for('video_feed') }}" alt="Video Stream">
+            </div>
+
+            <div class="controls">
+                <button id="scanConnectBtn" class="btn btn-start" onclick="scanAndConnect()">Scan & Connect IMU</button>
+                <button id="disconnectBtn" class="btn btn-stop" onclick="disconnectIMU()" disabled>Disconnect IMU</button>
             </div>
 
             <div class="controls">
@@ -242,6 +247,10 @@
                 <div class="status-item">
                     <span class="status-label">Camera Status:</span>
                     <span id="cameraStatus" class="status-value">Checking...</span>
+                </div>
+                <div class="status-item">
+                    <span class="status-label">IMU Status:</span>
+                    <span id="imuStatus" class="status-value">Not connected</span>
                 </div>
                 <div class="status-item">
                     <span class="status-label">Session Status:</span>
@@ -281,11 +290,12 @@
             <div class="info">
                 <h3>📋 Instructions</h3>
                 <ul>
-                    <li>Click "Start Session" to begin recording video</li>
+                    <li><strong>Step 1:</strong> Click "Scan & Connect IMU" to connect to your WiT IMU device via Bluetooth</li>
+                    <li><strong>Step 2:</strong> Click "Start Session" to begin recording video and IMU data</li>
                     <li>The video stream shows a live preview (pose estimation runs AFTER recording)</li>
                     <li>Click "Stop Session" when done - processing will begin automatically</li>
-                    <li><strong>After recording:</strong> MediaPipe extracts poses → FoG model runs inference → Annotated video created</li>
-                    <li>Output files saved in <code>output/</code>: JSON (pose + FoG data) + MP4 (annotated video)</li>
+                    <li><strong>After recording:</strong> MediaPipe extracts poses → Hybrid model runs inference with pose + IMU data</li>
+                    <li>Output files saved in <code>output/</code>: JSON (pose + IMU + FoG data) + MP4 (video) + IMU data file</li>
                 </ul>
             </div>
         </div>
@@ -303,6 +313,84 @@
             setTimeout(() => {
                 notification.classList.remove('show');
             }, 3000);
+        }
+
+        async function scanAndConnect() {
+            try {
+                document.getElementById('scanConnectBtn').disabled = true;
+                showNotification('Scanning for IMU devices...', 'info');
+                
+                const scanResponse = await fetch('/api/imu/scan');
+                const scanData = await scanResponse.json();
+                
+                if (scanData.status === 'success' && scanData.devices && scanData.devices.length > 0) {
+                    // Auto-connect to first device found
+                    const device = scanData.devices[0];
+                    showNotification(`Found ${device.name}, connecting...`, 'info');
+                    
+                    const connectResponse = await fetch('/api/imu/connect', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({address: device.address})
+                    });
+                    
+                    const connectData = await connectResponse.json();
+                    
+                    if (connectData.status === 'success') {
+                        showNotification('IMU connected successfully!', 'success');
+                        document.getElementById('disconnectBtn').disabled = false;
+                        updateIMUStatus();
+                    } else {
+                        showNotification('Failed to connect: ' + connectData.message, 'error');
+                        document.getElementById('scanConnectBtn').disabled = false;
+                    }
+                } else {
+                    showNotification('No IMU devices found. Make sure device is on.', 'error');
+                    document.getElementById('scanConnectBtn').disabled = false;
+                }
+            } catch (error) {
+                showNotification('Error: ' + error.message, 'error');
+                document.getElementById('scanConnectBtn').disabled = false;
+            }
+        }
+
+        async function disconnectIMU() {
+            try {
+                const response = await fetch('/api/imu/disconnect', {
+                    method: 'POST'
+                });
+                
+                const data = await response.json();
+                
+                if (data.status === 'success') {
+                    showNotification('IMU disconnected', 'info');
+                    document.getElementById('scanConnectBtn').disabled = false;
+                    document.getElementById('disconnectBtn').disabled = true;
+                    updateIMUStatus();
+                } else {
+                    showNotification('Failed to disconnect', 'error');
+                }
+            } catch (error) {
+                showNotification('Error: ' + error.message, 'error');
+            }
+        }
+
+        async function updateIMUStatus() {
+            try {
+                const response = await fetch('/api/imu/status');
+                const data = await response.json();
+                
+                const imuStatusEl = document.getElementById('imuStatus');
+                if (data.connected) {
+                    imuStatusEl.textContent = '✓ Connected';
+                    imuStatusEl.className = 'status-value camera-working';
+                } else {
+                    imuStatusEl.textContent = '✗ Not connected';
+                    imuStatusEl.className = 'status-value camera-error';
+                }
+            } catch (error) {
+                console.error('Error checking IMU status:', error);
+            }
         }
 
         async function startSession() {
@@ -566,11 +654,25 @@
             // Update model status
             const modelStatusEl = document.getElementById('modelStatus');
             if (data.model_loaded) {
-                modelStatusEl.textContent = '✓ Loaded';
+                modelStatusEl.textContent = '✓ Loaded (Hybrid)';
                 modelStatusEl.className = 'status-value camera-working';
             } else {
                 modelStatusEl.textContent = '✗ Not loaded';
                 modelStatusEl.className = 'status-value camera-error';
+            }
+            
+            // Update IMU status
+            const imuStatusEl = document.getElementById('imuStatus');
+            if (data.imu_connected) {
+                imuStatusEl.textContent = '✓ Connected';
+                imuStatusEl.className = 'status-value camera-working';
+                document.getElementById('scanConnectBtn').disabled = true;
+                document.getElementById('disconnectBtn').disabled = false;
+            } else {
+                imuStatusEl.textContent = '✗ Not connected';
+                imuStatusEl.className = 'status-value camera-error';
+                document.getElementById('scanConnectBtn').disabled = false;
+                document.getElementById('disconnectBtn').disabled = true;
             }
         }
 

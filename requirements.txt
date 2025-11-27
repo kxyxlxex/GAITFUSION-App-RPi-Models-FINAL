@@ -5,7 +5,9 @@ numpy==1.26.4
 picamera2==0.3.12
 tflite-runtime==2.14.0
 tensorflow==2.18.0
+bleak==0.21.1
 # Note: tflite-runtime is for app.py (TFLite model)
 # tensorflow 2.18.0 includes Keras 3.x for tfapp.py (model saved with Keras 3.8.0)
 # TensorFlow 2.16+ includes Keras 3.x by default, so no separate keras package needed
 # numpy updated to 1.26.4 for TensorFlow 2.18 compatibility
+# bleak is for Bluetooth Low Energy IMU device communication

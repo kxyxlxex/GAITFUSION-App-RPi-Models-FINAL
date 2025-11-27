@@ -8,6 +8,10 @@ from datetime import datetime
 from threading import Thread, Lock
 import time
 from picamera2 import Picamera2
+import asyncio
+import bleak
+from collections import deque
+from imu_handler import IMUDevice
 
 try:
     from libcamera import Transform
@@ -43,8 +47,21 @@ video_writer_lock = Lock()  # Protect video_writer access across threads
 current_frame = None
 output_file = None
 video_file = None
+imu_file = None  # IMU data file
 video_writer = None
 processing_result = None  # Store results when background processing completes
+
+# IMU device and data
+imu_device = None
+imu_data = {'accel': {'x': 0.0, 'y': 0.0, 'z': 0.0}, 'gyro': {'x': 0.0, 'y': 0.0, 'z': 0.0}}
+imu_history = {
+    'accel': {'x': deque(maxlen=200), 'y': deque(maxlen=200), 'z': deque(maxlen=200)},
+    'gyro': {'x': deque(maxlen=200), 'y': deque(maxlen=200), 'z': deque(maxlen=200)},
+    'timestamps': deque(maxlen=200)
+}
+imu_recording_buffer = []  # Buffer to store IMU data during recording
+loop = None
+loop_thread = None
 
 def get_pose_estimator():
     """Get or create pose estimator for post-processing (model_complexity=1 for balance of speed/accuracy)"""
@@ -58,10 +75,63 @@ def get_pose_estimator():
         )
     return pose_estimator
 
-MODEL_PATH = 'fog_video_model.h5'
+def imu_callback(device):
+    """Callback when IMU data is received"""
+    global imu_data, imu_history, imu_recording_buffer, is_recording
+    timestamp = datetime.now().timestamp()
+    
+    imu_data = {
+        'accel': {
+            'x': device.get('AccX') or 0.0,
+            'y': device.get('AccY') or 0.0,
+            'z': device.get('AccZ') or 0.0
+        },
+        'gyro': {
+            'x': device.get('AsX') or 0.0,
+            'y': device.get('AsY') or 0.0,
+            'z': device.get('AsZ') or 0.0
+        }
+    }
+    
+    imu_history['accel']['x'].append(imu_data['accel']['x'])
+    imu_history['accel']['y'].append(imu_data['accel']['y'])
+    imu_history['accel']['z'].append(imu_data['accel']['z'])
+    imu_history['gyro']['x'].append(imu_data['gyro']['x'])
+    imu_history['gyro']['y'].append(imu_data['gyro']['y'])
+    imu_history['gyro']['z'].append(imu_data['gyro']['z'])
+    imu_history['timestamps'].append(timestamp)
+    
+    # If recording, add to buffer
+    if is_recording:
+        imu_recording_buffer.append({
+            'timestamp': timestamp,
+            'accel': imu_data['accel'].copy(),
+            'gyro': imu_data['gyro'].copy()
+        })
+
+def run_async_loop():
+    """Run asyncio event loop in separate thread"""
+    global loop
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.run_forever()
+
+def start_loop():
+    """Start async loop in background thread"""
+    global loop_thread
+    if loop_thread is None or not loop_thread.is_alive():
+        loop_thread = threading.Thread(target=run_async_loop, daemon=True)
+        loop_thread.start()
+
+def is_imu_connected():
+    """Check if IMU device is connected"""
+    return imu_device is not None and imu_device.is_open and imu_device.is_connected
+
+MODEL_PATH = 'fog_hybrid_model.h5'
 WINDOW_PTS = 300
 LOWER_BODY_INDICES = [13, 14, 15, 16]
 NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
+NUM_IMU_FEATURES = 3  # 3 gyroscope features (AsX, AsY, AsZ)
 SMOOTHING_WINDOW = 3
 PREDICTION_THRESHOLD = 0.75  # Default threshold (optimal threshold from training should be used)
 
@@ -125,7 +195,7 @@ def load_model():
         # Run warmup inference with zeros to initialize LSTM state variables
         # This is required for stateful models - the first inference initializes internal state
         try:
-            warmup_input = np.zeros((1, WINDOW_PTS, NUM_KEYPOINTS * 2), dtype=np.float32)
+            warmup_input = np.zeros((1, WINDOW_PTS, NUM_KEYPOINTS * 2 + NUM_IMU_FEATURES), dtype=np.float32)
             _ = model.predict(warmup_input, verbose=0)
             print("Model warmup complete (LSTM state initialized)")
         except Exception as e:
@@ -148,7 +218,7 @@ def reset_model():
     # Run warmup inference with zeros to reset LSTM state
     # This is faster than reloading and properly initializes state variables
     try:
-        warmup_input = np.zeros((1, WINDOW_PTS, NUM_KEYPOINTS * 2), dtype=np.float32)
+        warmup_input = np.zeros((1, WINDOW_PTS, NUM_KEYPOINTS * 2 + NUM_IMU_FEATURES), dtype=np.float32)
         _ = model.predict(warmup_input, verbose=0)
         print("Model state reset via warmup inference")
         return True
@@ -176,16 +246,26 @@ def calculate_motion_features(keypoints):
     return np.concatenate([first_frame, differences], axis=1)
 
 def process_pose_json_for_inference(json_path):
-    """Load and process pose JSON file for model inference"""
+    """Load and process pose + IMU JSON file for hybrid model inference"""
     with open(json_path, 'r') as f:
         data = json.load(f)
     
     pose_data_list = data.get('pose_data', [])
+    imu_data_list = data.get('imu_data', [])
+    
     if not pose_data_list:
         return None, None
     
     keypoints_list = []
+    imu_list = []
     timestamps = []
+    
+    # Create IMU lookup by timestamp for synchronization
+    imu_lookup = {}
+    for imu_frame in imu_data_list:
+        ts = imu_frame.get('timestamp', 0)
+        gyro = imu_frame.get('gyro', {})
+        imu_lookup[ts] = [gyro.get('x', 0.0), gyro.get('y', 0.0), gyro.get('z', 0.0)]
     
     for frame_data in pose_data_list:
         landmarks = frame_data.get('landmarks', [])
@@ -200,13 +280,27 @@ def process_pose_json_for_inference(json_path):
             else:
                 frame_kp.extend([0.0, 0.0])
         
+        timestamp = frame_data.get('timestamp', 0)
+        
+        # Find matching IMU data (closest timestamp within 0.1 second)
+        imu_features = [0.0, 0.0, 0.0]  # Default if no IMU data
+        if imu_lookup:
+            min_diff = float('inf')
+            for imu_ts, imu_vals in imu_lookup.items():
+                diff = abs(imu_ts - timestamp)
+                if diff < min_diff and diff < 0.1:
+                    min_diff = diff
+                    imu_features = imu_vals
+        
         keypoints_list.append(frame_kp)
-        timestamps.append(frame_data.get('timestamp', 0))
+        imu_list.append(imu_features)
+        timestamps.append(timestamp)
     
     if len(keypoints_list) < WINDOW_PTS:
         return None, None
     
     keypoints = np.array(keypoints_list, dtype=np.float32)
+    imu_features = np.array(imu_list, dtype=np.float32)
     timestamps = np.array(timestamps)
     
     # Shape: (1, n_frames, 8) - 8 features = 4 keypoints × 2 coords
@@ -217,10 +311,19 @@ def process_pose_json_for_inference(json_path):
     keypoints_motion = calculate_motion_features(keypoints_processed.reshape(1, len(keypoints_processed), NUM_KEYPOINTS * 2))
     keypoints_motion = keypoints_motion.reshape(len(keypoints_processed), NUM_KEYPOINTS * 2)
     
-    return keypoints_motion, timestamps
+    # Smooth IMU data
+    imu_reshaped = imu_features.reshape(1, len(imu_features), NUM_IMU_FEATURES)
+    imu_smoothed = smooth_keypoints(imu_reshaped, window_size=SMOOTHING_WINDOW)
+    imu_processed = imu_smoothed.reshape(len(imu_features), NUM_IMU_FEATURES)
+    
+    # Combine pose motion and IMU features
+    # Shape: (n_frames, 8 + 3) = (n_frames, 11)
+    combined_features = np.concatenate([keypoints_motion, imu_processed], axis=1)
+    
+    return combined_features, timestamps
 
 def run_inference_on_session(json_path):
-    """Run model inference on a recorded session JSON file"""
+    """Run hybrid model inference on a recorded session JSON file (pose + IMU)"""
     global model, processing_status
     
     if model is None:
@@ -229,13 +332,13 @@ def run_inference_on_session(json_path):
     # Reset model state before inference (important for stateful models like LSTMs)
     reset_model()
     
-    # Process the JSON file
-    keypoints, timestamps = process_pose_json_for_inference(json_path)
-    if keypoints is None:
+    # Process the JSON file (now returns combined pose + IMU features)
+    combined_features, timestamps = process_pose_json_for_inference(json_path)
+    if combined_features is None:
         return None, "Insufficient data or processing error"
     
     predictions = []
-    n_frames = len(keypoints)
+    n_frames = len(combined_features)
     if n_frames < WINDOW_PTS:
         return None, f"Insufficient frames: {n_frames} < {WINDOW_PTS} required"
     
@@ -253,10 +356,11 @@ def run_inference_on_session(json_path):
         if start_idx < 0:
             break
         
-        window_input = keypoints[start_idx:end_idx].reshape(1, WINDOW_PTS, NUM_KEYPOINTS * 2).astype(np.float32)
+        # Shape: (1, WINDOW_PTS, NUM_KEYPOINTS*2 + NUM_IMU_FEATURES) = (1, 300, 11)
+        window_input = combined_features[start_idx:end_idx].reshape(1, WINDOW_PTS, NUM_KEYPOINTS * 2 + NUM_IMU_FEATURES).astype(np.float32)
         
         try:
-            # Use TensorFlow Keras model.predict() instead of TFLite interpreter
+            # Use TensorFlow Keras model.predict() with hybrid input
             prediction = model.predict(window_input, verbose=0)
             
             if len(prediction.shape) == 3:
@@ -541,8 +645,8 @@ def video_feed():
 
 @app.route('/start_session', methods=['POST'])
 def start_session():
-    """Start a new recording session"""
-    global is_recording, output_file, video_file, video_writer, camera
+    """Start a new recording session (video + IMU)"""
+    global is_recording, output_file, video_file, imu_file, video_writer, camera, imu_recording_buffer
     
     if is_recording:
         return jsonify({'status': 'error', 'message': 'Session already running'}), 400
@@ -563,8 +667,13 @@ def start_session():
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     json_filename = f'pose_session_{timestamp}.json'
     video_filename = f'pose_session_{timestamp}.mp4'
+    imu_filename = f'imu_session_{timestamp}.json'
     output_file = os.path.join(OUTPUT_DIR, json_filename)
     video_file = os.path.join(OUTPUT_DIR, video_filename)
+    imu_file = os.path.join(OUTPUT_DIR, imu_filename)
+    
+    # Clear IMU recording buffer
+    imu_recording_buffer.clear()
     
     try:
         # Create video writer
@@ -576,6 +685,10 @@ def start_session():
             raise Exception("Failed to open video writer")
         
         print("✓ Video recording started")
+        if is_imu_connected():
+            print("✓ IMU recording started")
+        else:
+            print("⚠ IMU not connected - recording video only")
     except Exception as e:
         print(f"Failed to start video recording: {e}")
         video_writer = None
@@ -587,11 +700,13 @@ def start_session():
         'status': 'success',
         'message': 'Session started',
         'output_file': output_file,
-        'video_file': video_file
+        'video_file': video_file,
+        'imu_file': imu_file,
+        'imu_connected': is_imu_connected()
     })
 
-def process_video_background(vid_file, out_file):
-    """Background thread: extract poses from video and run inference"""
+def process_video_background(vid_file, out_file, imu_buf):
+    """Background thread: extract poses from video, save IMU data, and run inference"""
     global is_processing, processing_status, processing_result
     
     try:
@@ -612,18 +727,23 @@ def process_video_background(vid_file, out_file):
             is_processing = False
             return
         
-        # Build session data
+        # Build session data with pose and IMU
         frames_count = len(pose_data_list)
+        imu_frames_count = len(imu_buf)
         session_data = {
             'session_info': {
                 'start_time': pose_data_list[0]['timestamp'] if pose_data_list else None,
                 'end_time': pose_data_list[-1]['timestamp'] if pose_data_list else None,
                 'total_frames': frames_count,
+                'imu_frames': imu_frames_count,
                 'inference_complete': False,
                 'video_file': vid_file
             },
-            'pose_data': pose_data_list
+            'pose_data': pose_data_list,
+            'imu_data': imu_buf
         }
+        
+        print(f"✓ Captured {imu_frames_count} IMU samples")
         
         # Run inference if model is available
         fog_count = 0
@@ -706,7 +826,7 @@ def process_video_background(vid_file, out_file):
 @app.route('/stop_session', methods=['POST'])
 def stop_session():
     """Stop recording and start background processing (returns immediately)"""
-    global is_recording, is_processing, processing_status, processing_result, output_file, video_file
+    global is_recording, is_processing, processing_status, processing_result, output_file, video_file, imu_file, imu_recording_buffer
     
     if not is_recording:
         return jsonify({'status': 'error', 'message': 'No session running'}), 400
@@ -716,6 +836,9 @@ def stop_session():
     is_processing = True
     processing_status = "Stopping video recording..."
     processing_result = None  # Clear previous results
+    
+    # Copy IMU buffer before clearing
+    imu_buffer_copy = list(imu_recording_buffer)
     
     # Stop video writer (with lock to prevent race condition)
     global video_writer
@@ -731,27 +854,39 @@ def stop_session():
                 print(f"Error stopping video recording: {e}")
                 video_writer = None
     
+    # Save IMU data to separate file
+    if imu_file and imu_buffer_copy:
+        try:
+            with open(imu_file, 'w') as f:
+                json.dump({'imu_data': imu_buffer_copy}, f, indent=2)
+            print(f"✓ IMU data saved: {imu_file} ({len(imu_buffer_copy)} samples)")
+        except Exception as e:
+            print(f"Error saving IMU data: {e}")
+    
     # Check video file exists
     if not video_file or not os.path.exists(video_file):
         is_processing = False
         processing_status = ""
         output_file = None
         video_file = None
+        imu_file = None
         return jsonify({'status': 'error', 'message': 'Video file not found'}), 500
     
-    # Start background processing thread
+    # Start background processing thread with IMU data
     vid_file = video_file
     out_file = output_file
     output_file = None
     video_file = None
+    imu_file = None
     
-    Thread(target=process_video_background, args=(vid_file, out_file), daemon=True).start()
+    Thread(target=process_video_background, args=(vid_file, out_file, imu_buffer_copy), daemon=True).start()
     
     return jsonify({
         'status': 'success',
         'message': 'Recording stopped, processing started in background',
         'video_file': vid_file,
-        'output_file': out_file
+        'output_file': out_file,
+        'imu_samples': len(imu_buffer_copy)
     })
 
 @app.route('/status', methods=['GET'])
@@ -765,7 +900,8 @@ def get_status():
         'output_file': output_file,
         'camera_initialized': camera is not None,
         'camera_working': camera is not None and current_frame is not None,
-        'model_loaded': model is not None
+        'model_loaded': model is not None,
+        'imu_connected': is_imu_connected()
     }
     # Include results when processing is complete
     if processing_result is not None:
@@ -848,6 +984,130 @@ def run_inference():
         'file': json_path
     })
 
+@app.route('/api/imu-data')
+def get_imu_data():
+    """Get latest IMU data"""
+    global imu_data, imu_history
+    
+    if is_imu_connected():
+        return jsonify({
+            'latest': imu_data,
+            'history': {
+                'accel': {
+                    'x': list(imu_history['accel']['x']),
+                    'y': list(imu_history['accel']['y']),
+                    'z': list(imu_history['accel']['z'])
+                },
+                'gyro': {
+                    'x': list(imu_history['gyro']['x']),
+                    'y': list(imu_history['gyro']['y']),
+                    'z': list(imu_history['gyro']['z'])
+                },
+                'timestamps': list(imu_history['timestamps'])
+            }
+        })
+    else:
+        return jsonify({
+            'latest': {'accel': {'x': 0, 'y': 0, 'z': 0}, 'gyro': {'x': 0, 'y': 0, 'z': 0}},
+            'history': {'accel': {'x': [], 'y': [], 'z': []}, 'gyro': {'x': [], 'y': [], 'z': []}, 'timestamps': []}
+        })
+
+@app.route('/api/imu/scan', methods=['GET'])
+def scan_imu():
+    """Scan for Bluetooth IMU devices"""
+    async def _scan():
+        try:
+            devices = await bleak.BleakScanner.discover(timeout=10.0)
+            found = []
+            for d in devices:
+                if d.name:
+                    name_upper = d.name.upper()
+                    if any(keyword in name_upper for keyword in ["WT", "WIT", "BWT", "WITMOTION"]):
+                        found.append({'name': d.name, 'address': d.address})
+            return found
+        except Exception as e:
+            print(f"Scan error: {e}")
+            return []
+    
+    start_loop()
+    try:
+        devices = asyncio.run_coroutine_threadsafe(_scan(), loop).result(timeout=15)
+        return jsonify({'status': 'success', 'devices': devices})
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@app.route('/api/imu/connect', methods=['POST'])
+def connect_imu():
+    """Connect to IMU device"""
+    global imu_device, loop
+    
+    data = request.json
+    mac_address = data.get('address')
+    
+    if not mac_address:
+        return jsonify({'status': 'error', 'message': 'MAC address required'}), 400
+    
+    async def _connect():
+        global imu_device
+        try:
+            ble_device = await bleak.BleakScanner.find_device_by_address(mac_address, timeout=20)
+            if ble_device:
+                imu_device = IMUDevice("IMU1", ble_device, imu_callback)
+                await imu_device.connect()
+                
+                for attempt in range(10):
+                    await asyncio.sleep(0.5)
+                    if is_imu_connected():
+                        return {'status': 'success', 'message': 'Connected'}
+                
+                return {'status': 'error', 'message': 'Connection timeout'}
+            else:
+                return {'status': 'error', 'message': 'Device not found'}
+        except Exception as e:
+            return {'status': 'error', 'message': str(e)}
+    
+    start_loop()
+    try:
+        result = asyncio.run_coroutine_threadsafe(_connect(), loop).result(timeout=25)
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@app.route('/api/imu/disconnect', methods=['POST'])
+def disconnect_imu():
+    """Disconnect from IMU device"""
+    global imu_device, imu_history, loop
+    
+    if imu_device:
+        async def _disconnect():
+            await imu_device.disconnect()
+        
+        start_loop()
+        try:
+            asyncio.run_coroutine_threadsafe(_disconnect(), loop).result(timeout=5)
+        except:
+            pass
+        imu_device = None
+        for key in imu_history:
+            if isinstance(imu_history[key], dict):
+                for subkey in imu_history[key]:
+                    if isinstance(imu_history[key][subkey], deque):
+                        imu_history[key][subkey].clear()
+            elif isinstance(imu_history[key], deque):
+                imu_history[key].clear()
+        return jsonify({'status': 'success', 'message': 'Disconnected'})
+    else:
+        return jsonify({'status': 'error', 'message': 'Not connected'}), 400
+
+@app.route('/api/imu/status', methods=['GET'])
+def imu_status():
+    """Get IMU connection status"""
+    connected = is_imu_connected()
+    return jsonify({
+        'connected': connected,
+        'device': imu_device.device_name if connected and imu_device else None
+    })
+
 @app.route('/list_sessions', methods=['GET'])
 def list_sessions():
     """List all recorded sessions"""
@@ -876,21 +1136,35 @@ def list_sessions():
     })
 
 if __name__ == '__main__':
-    print("Loading model...")
+    print("Loading hybrid model...")
     if load_model():
-        print("✓ Model loaded successfully")
+        print("✓ Hybrid model loaded successfully")
     else:
         print("⚠ Model not loaded - inference will be disabled")
     
     print("Initializing camera...")
     if init_camera():
         print("✓ Camera initialized successfully")
+        
+        print("Starting async loop for IMU...")
+        start_loop()
+        print("✓ Async loop started")
+        
         print("Starting web server on http://0.0.0.0:5000")
         Thread(target=video_capture_worker, daemon=True).start()
         try:
             app.run(host='0.0.0.0', port=5000, threaded=True, debug=False)
         finally:
             close_camera()
+            # Cleanup IMU connection
+            if imu_device:
+                async def _cleanup():
+                    await imu_device.disconnect()
+                if loop:
+                    try:
+                        asyncio.run_coroutine_threadsafe(_cleanup(), loop).result(timeout=5)
+                    except:
+                        pass
     else:
         print("=" * 60)
         print("ERROR: Failed to initialize camera!")
