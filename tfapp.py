@@ -103,33 +103,62 @@ def load_model():
         print("TensorFlow not available - model inference disabled")
         return False
     
+    print(f"TensorFlow version: {tf.__version__}")
+    
     if not os.path.exists(MODEL_PATH):
         print(f"Model file not found: {MODEL_PATH}")
         return False
     
     try:
-        # Handle batch_shape compatibility issue between TensorFlow versions
-        # Older TF versions used 'batch_shape', newer versions use 'shape'
-        import keras
+        # Load using h5py to inspect the model first
+        import h5py
         
-        @keras.saving.register_keras_serializable(package="Custom", name="InputLayer")
-        class CustomInputLayer(keras.layers.InputLayer):
-            def __init__(self, batch_shape=None, **kwargs):
-                # Convert batch_shape to shape (remove batch dimension)
-                if batch_shape is not None:
-                    kwargs['shape'] = batch_shape[1:]
-                super().__init__(**kwargs)
+        print("Attempting to load model with compatibility fix...")
         
-        # Load model with custom objects for backward compatibility
-        custom_objects = {'InputLayer': CustomInputLayer}
-        
-        try:
-            model = tf.keras.models.load_model(MODEL_PATH, custom_objects=custom_objects, compile=False)
-            print(f"Model loaded successfully from {MODEL_PATH}")
-        except Exception as e:
-            print(f"Failed with custom InputLayer, trying compile=False only: {e}")
-            model = tf.keras.models.load_model(MODEL_PATH, compile=False)
-            print(f"Model loaded successfully from {MODEL_PATH} (compile=False)")
+        # Read the HDF5 file and modify the config on the fly
+        with h5py.File(MODEL_PATH, 'r') as f:
+            # Check if this is a Keras model
+            if 'model_config' in f.attrs:
+                import json
+                model_config = json.loads(f.attrs['model_config'])
+                
+                # Fix the InputLayer config: replace batch_shape with shape
+                if 'config' in model_config and 'layers' in model_config['config']:
+                    for layer in model_config['config']['layers']:
+                        if layer.get('class_name') == 'InputLayer':
+                            if 'batch_shape' in layer['config']:
+                                batch_shape = layer['config']['batch_shape']
+                                # Convert batch_shape to shape (remove batch dimension)
+                                layer['config']['shape'] = batch_shape[1:]
+                                del layer['config']['batch_shape']
+                                print(f"Fixed InputLayer config: batch_shape {batch_shape} -> shape {layer['config']['shape']}")
+                
+                # Create a temporary fixed model file
+                import tempfile
+                import shutil
+                
+                with tempfile.NamedTemporaryFile(suffix='.h5', delete=False) as tmp_file:
+                    tmp_path = tmp_file.name
+                
+                # Copy the original file
+                shutil.copy2(MODEL_PATH, tmp_path)
+                
+                # Update the config in the temporary file
+                with h5py.File(tmp_path, 'r+') as tmp_f:
+                    tmp_f.attrs['model_config'] = json.dumps(model_config).encode('utf-8')
+                
+                # Load the fixed model
+                model = tf.keras.models.load_model(tmp_path, compile=False)
+                
+                # Clean up temporary file
+                import os as os_module
+                os_module.unlink(tmp_path)
+                
+                print(f"Model loaded successfully from {MODEL_PATH} (with compatibility fix)")
+            else:
+                # Try loading directly as fallback
+                model = tf.keras.models.load_model(MODEL_PATH, compile=False)
+                print(f"Model loaded successfully from {MODEL_PATH}")
         
         print(f"Model input shape: {model.input_shape}")
         print(f"Model output shape: {model.output_shape}")
