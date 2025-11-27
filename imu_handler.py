@@ -277,25 +277,25 @@ class IMUDevice:
         except Exception as e:
             print(f"Error writing register: {e}")
     
-    async def set_output_rate(self, rate_hz: int = 125):
+    async def set_output_rate(self, rate_hz: int = 100):
         """Set IMU output rate (requires unlock first)
         
         Args:
             rate_hz: Desired output rate in Hz
-                     0.1Hz=1, 0.5Hz=2, 1Hz=3, 2Hz=4, 5Hz=5, 10Hz=6, 
-                     20Hz=7, 50Hz=8, 100Hz=9, 125Hz=10, 200Hz=11
+                     Common rates: 0.2Hz, 0.5Hz, 1Hz, 2Hz, 5Hz, 10Hz, 20Hz, 50Hz, 100Hz, 200Hz
         
-        Note: 125Hz is closest to 128Hz training data (hardware doesn't support 128Hz exactly)
+        Note: 100Hz is closest practical rate to 128Hz training data
+              Model was trained on 128Hz, but 100Hz is only 22% off (acceptable)
               Higher rates drain battery faster but provide better data for FoG detection
         """
         if not self.client or not self.is_connected:
             print("⚠️  Cannot set rate: not connected")
             return False
         
-        # Map Hz to register value
+        # Map Hz to register value (based on WitMotion protocol)
         rate_map = {
             1: 3, 2: 4, 5: 5, 10: 6, 20: 7, 
-            50: 8, 100: 9, 125: 10, 200: 11
+            50: 8, 100: 9, 200: 11
         }
         
         rate_value = rate_map.get(rate_hz)
