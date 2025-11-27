@@ -6,6 +6,7 @@ import json
 import os
 from datetime import datetime
 from threading import Thread, Lock
+import threading
 import time
 from picamera2 import Picamera2
 import asyncio
@@ -194,9 +195,11 @@ def load_model():
         
         # Run warmup inference with zeros to initialize LSTM state variables
         # This is required for stateful models - the first inference initializes internal state
+        # Hybrid model has TWO inputs: [imu_input, pose_input]
         try:
-            warmup_input = np.zeros((1, WINDOW_PTS, NUM_KEYPOINTS * 2 + NUM_IMU_FEATURES), dtype=np.float32)
-            _ = model.predict(warmup_input, verbose=0)
+            warmup_imu = np.zeros((1, WINDOW_PTS, NUM_IMU_FEATURES), dtype=np.float32)
+            warmup_pose = np.zeros((1, WINDOW_PTS, NUM_KEYPOINTS * 2), dtype=np.float32)
+            _ = model.predict([warmup_imu, warmup_pose], verbose=0)
             print("Model warmup complete (LSTM state initialized)")
         except Exception as e:
             print(f"Warning: Model warmup failed: {e}")
@@ -217,9 +220,11 @@ def reset_model():
     
     # Run warmup inference with zeros to reset LSTM state
     # This is faster than reloading and properly initializes state variables
+    # Hybrid model has TWO inputs: [imu_input, pose_input]
     try:
-        warmup_input = np.zeros((1, WINDOW_PTS, NUM_KEYPOINTS * 2 + NUM_IMU_FEATURES), dtype=np.float32)
-        _ = model.predict(warmup_input, verbose=0)
+        warmup_imu = np.zeros((1, WINDOW_PTS, NUM_IMU_FEATURES), dtype=np.float32)
+        warmup_pose = np.zeros((1, WINDOW_PTS, NUM_KEYPOINTS * 2), dtype=np.float32)
+        _ = model.predict([warmup_imu, warmup_pose], verbose=0)
         print("Model state reset via warmup inference")
         return True
     except Exception as e:
@@ -246,7 +251,10 @@ def calculate_motion_features(keypoints):
     return np.concatenate([first_frame, differences], axis=1)
 
 def process_pose_json_for_inference(json_path):
-    """Load and process pose + IMU JSON file for hybrid model inference"""
+    """Load and process pose + IMU JSON file for hybrid model inference
+    
+    Returns: (pose_features, imu_features, timestamps) as separate arrays
+    """
     with open(json_path, 'r') as f:
         data = json.load(f)
     
@@ -254,7 +262,7 @@ def process_pose_json_for_inference(json_path):
     imu_data_list = data.get('imu_data', [])
     
     if not pose_data_list:
-        return None, None
+        return None, None, None
     
     keypoints_list = []
     imu_list = []
@@ -297,12 +305,13 @@ def process_pose_json_for_inference(json_path):
         timestamps.append(timestamp)
     
     if len(keypoints_list) < WINDOW_PTS:
-        return None, None
+        return None, None, None
     
     keypoints = np.array(keypoints_list, dtype=np.float32)
     imu_features = np.array(imu_list, dtype=np.float32)
     timestamps = np.array(timestamps)
     
+    # Process pose features
     # Shape: (1, n_frames, 8) - 8 features = 4 keypoints × 2 coords
     keypoints_reshaped = keypoints.reshape(1, len(keypoints), NUM_KEYPOINTS * 2)
     keypoints_smoothed = smooth_keypoints(keypoints_reshaped, window_size=SMOOTHING_WINDOW)
@@ -311,19 +320,20 @@ def process_pose_json_for_inference(json_path):
     keypoints_motion = calculate_motion_features(keypoints_processed.reshape(1, len(keypoints_processed), NUM_KEYPOINTS * 2))
     keypoints_motion = keypoints_motion.reshape(len(keypoints_processed), NUM_KEYPOINTS * 2)
     
+    # Process IMU features
     # Smooth IMU data
     imu_reshaped = imu_features.reshape(1, len(imu_features), NUM_IMU_FEATURES)
     imu_smoothed = smooth_keypoints(imu_reshaped, window_size=SMOOTHING_WINDOW)
     imu_processed = imu_smoothed.reshape(len(imu_features), NUM_IMU_FEATURES)
     
-    # Combine pose motion and IMU features
-    # Shape: (n_frames, 8 + 3) = (n_frames, 11)
-    combined_features = np.concatenate([keypoints_motion, imu_processed], axis=1)
-    
-    return combined_features, timestamps
+    # Return separate arrays for the two model inputs
+    return keypoints_motion, imu_processed, timestamps
 
 def run_inference_on_session(json_path):
-    """Run hybrid model inference on a recorded session JSON file (pose + IMU)"""
+    """Run hybrid model inference on a recorded session JSON file (pose + IMU)
+    
+    Hybrid model expects TWO separate inputs: [imu_input, pose_input]
+    """
     global model, processing_status
     
     if model is None:
@@ -332,13 +342,13 @@ def run_inference_on_session(json_path):
     # Reset model state before inference (important for stateful models like LSTMs)
     reset_model()
     
-    # Process the JSON file (now returns combined pose + IMU features)
-    combined_features, timestamps = process_pose_json_for_inference(json_path)
-    if combined_features is None:
+    # Process the JSON file (now returns separate pose and IMU features)
+    pose_features, imu_features, timestamps = process_pose_json_for_inference(json_path)
+    if pose_features is None or imu_features is None:
         return None, "Insufficient data or processing error"
     
     predictions = []
-    n_frames = len(combined_features)
+    n_frames = len(pose_features)
     if n_frames < WINDOW_PTS:
         return None, f"Insufficient frames: {n_frames} < {WINDOW_PTS} required"
     
@@ -356,12 +366,15 @@ def run_inference_on_session(json_path):
         if start_idx < 0:
             break
         
-        # Shape: (1, WINDOW_PTS, NUM_KEYPOINTS*2 + NUM_IMU_FEATURES) = (1, 300, 11)
-        window_input = combined_features[start_idx:end_idx].reshape(1, WINDOW_PTS, NUM_KEYPOINTS * 2 + NUM_IMU_FEATURES).astype(np.float32)
+        # Prepare TWO separate inputs for the hybrid model
+        # IMU input: shape (1, WINDOW_PTS, 3)
+        imu_window = imu_features[start_idx:end_idx].reshape(1, WINDOW_PTS, NUM_IMU_FEATURES).astype(np.float32)
+        # Pose input: shape (1, WINDOW_PTS, 8)
+        pose_window = pose_features[start_idx:end_idx].reshape(1, WINDOW_PTS, NUM_KEYPOINTS * 2).astype(np.float32)
         
         try:
-            # Use TensorFlow Keras model.predict() with hybrid input
-            prediction = model.predict(window_input, verbose=0)
+            # Use TensorFlow Keras model.predict() with TWO inputs: [imu_input, pose_input]
+            prediction = model.predict([imu_window, pose_window], verbose=0)
             
             if len(prediction.shape) == 3:
                 pred_values = prediction[0, :, 0]
@@ -387,6 +400,8 @@ def run_inference_on_session(json_path):
             
         except Exception as e:
             print(f"Error during inference on window {w}: {e}")
+            import traceback
+            traceback.print_exc()
             # Try resetting the model and continue
             reset_model()
             continue
