@@ -5,8 +5,9 @@ numpy==1.24.2
 picamera2==0.3.12
 tflite-runtime==2.14.0
 tensorflow==2.14.0
+keras==3.8.0
 h5py==3.10.0
 # Note: tflite-runtime is for app.py (TFLite model)
-# tensorflow is for tfapp.py (full Keras .h5 model)
+# tensorflow + keras 3.8.0 is for tfapp.py (full Keras .h5 model saved with Keras 3.8.0)
 # h5py is needed to fix compatibility issues when loading .h5 models
-# All use version 2.14.0 to match the model format
+# Model was saved with Keras 3.8.0, so we install standalone Keras 3.8.0

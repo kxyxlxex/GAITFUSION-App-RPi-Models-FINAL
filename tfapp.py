@@ -17,10 +17,14 @@ except ImportError:
 
 try:
     import tensorflow as tf
+    # Use standalone Keras 3.x (not tf.keras) for model loading
+    # The model was saved with Keras 3.8.0
+    import keras
     TF_AVAILABLE = True
+    print(f"Using standalone Keras version: {keras.__version__}")
 except ImportError:
     TF_AVAILABLE = False
-    print("Warning: TensorFlow not available. Model inference will be disabled.")
+    print("Warning: TensorFlow/Keras not available. Model inference will be disabled.")
 
 app = Flask(__name__)
 
@@ -97,23 +101,23 @@ def close_camera():
         camera = None
 
 def load_model():
-    """Load TensorFlow Keras model (.h5)"""
+    """Load Keras model (.h5) using standalone Keras 3.x"""
     global model
     if not TF_AVAILABLE:
-        print("TensorFlow not available - model inference disabled")
+        print("TensorFlow/Keras not available - model inference disabled")
         return False
     
     print(f"TensorFlow version: {tf.__version__}")
+    print(f"Keras version: {keras.__version__}")
     
     if not os.path.exists(MODEL_PATH):
         print(f"Model file not found: {MODEL_PATH}")
         return False
     
     try:
-        # Load using h5py to inspect the model first
+        # Load using h5py to check model metadata
         import h5py
         
-        # First, check what Keras version was used to save the model
         with h5py.File(MODEL_PATH, 'r') as f:
             if 'keras_version' in f.attrs:
                 keras_version = f.attrs['keras_version']
@@ -126,67 +130,11 @@ def load_model():
                     backend = backend.decode('utf-8')
                 print(f"Model backend: {backend}")
         
-        print("Attempting to load model with compatibility fix...")
-        
-        # Read the HDF5 file and modify the config on the fly
-        with h5py.File(MODEL_PATH, 'r') as f:
-            # Check if this is a Keras model
-            if 'model_config' in f.attrs:
-                import json
-                model_config = json.loads(f.attrs['model_config'])
-                
-                # Fix the InputLayer config: InputLayer in newer Keras uses 'input_shape' not 'shape' or 'batch_shape'
-                if 'config' in model_config and 'layers' in model_config['config']:
-                    for layer in model_config['config']['layers']:
-                        if layer.get('class_name') == 'InputLayer':
-                            if 'batch_shape' in layer['config']:
-                                batch_shape = layer['config']['batch_shape']
-                                # Remove batch dimension and use 'input_shape' parameter
-                                input_shape = batch_shape[1:]
-                                
-                                # Clear old parameters and set only what InputLayer expects
-                                old_config = layer['config'].copy()
-                                layer['config'] = {
-                                    'name': old_config.get('name', 'input'),
-                                    'dtype': old_config.get('dtype', 'float32'),
-                                    'input_shape': input_shape
-                                }
-                                print(f"Fixed InputLayer config: batch_shape {batch_shape} -> input_shape {input_shape}")
-                
-                # Create a temporary fixed model file
-                import tempfile
-                import shutil
-                
-                with tempfile.NamedTemporaryFile(suffix='.h5', delete=False) as tmp_file:
-                    tmp_path = tmp_file.name
-                
-                # Copy the original file
-                shutil.copy2(MODEL_PATH, tmp_path)
-                
-                # Update the config in the temporary file
-                with h5py.File(tmp_path, 'r+') as tmp_f:
-                    tmp_f.attrs['model_config'] = json.dumps(model_config).encode('utf-8')
-                
-                # Load the fixed model with custom objects for DTypePolicy compatibility
-                from tensorflow.keras.mixed_precision import Policy as DTypePolicy
-                custom_objects = {'DTypePolicy': DTypePolicy}
-                
-                try:
-                    model = tf.keras.models.load_model(tmp_path, compile=False, custom_objects=custom_objects)
-                except Exception as e:
-                    print(f"Failed with DTypePolicy custom object: {e}")
-                    # Try without custom objects
-                    model = tf.keras.models.load_model(tmp_path, compile=False)
-                
-                # Clean up temporary file
-                import os as os_module
-                os_module.unlink(tmp_path)
-                
-                print(f"Model loaded successfully from {MODEL_PATH} (with compatibility fix)")
-            else:
-                # Try loading directly as fallback
-                model = tf.keras.models.load_model(MODEL_PATH, compile=False)
-                print(f"Model loaded successfully from {MODEL_PATH}")
+        # Use standalone Keras to load the model (not tf.keras)
+        # Keras 3.8.0 should handle models saved with Keras 3.8.0 correctly
+        print("Loading model with standalone Keras...")
+        model = keras.models.load_model(MODEL_PATH, compile=False)
+        print(f"Model loaded successfully from {MODEL_PATH}")
         
         print(f"Model input shape: {model.input_shape}")
         print(f"Model output shape: {model.output_shape}")
