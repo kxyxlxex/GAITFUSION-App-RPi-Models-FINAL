@@ -841,13 +841,14 @@ def process_video_background(vid_file, out_file, imu_buf):
                     pct_above_05 = round(count_above_05 / len(probabilities) * 100, 2) if probabilities else 0
                     
                     # Create a lookup dict from timestamp to prediction
-                    pred_lookup = {p['timestamp']: p['prediction'] for p in predictions}
+                    pred_lookup = {p['timestamp']: {'prediction': p['prediction'], 'probability': p['probability']} for p in predictions}
                     
-                    # Add FoG field to each frame in pose_data
+                    # Add FoG field and probability to each frame in pose_data
                     for frame in session_data['pose_data']:
                         frame_ts = frame['timestamp']
                         if frame_ts in pred_lookup:
-                            frame['FoG'] = pred_lookup[frame_ts]
+                            frame['FoG'] = pred_lookup[frame_ts]['prediction']
+                            frame['FoG_probability'] = pred_lookup[frame_ts]['probability']
                         else:
                             # Find closest timestamp match (within 0.1 second tolerance)
                             closest_pred = None
@@ -858,6 +859,7 @@ def process_video_background(vid_file, out_file, imu_buf):
                                     min_diff = diff
                                     closest_pred = pred
                             frame['FoG'] = closest_pred['prediction'] if closest_pred else None
+                            frame['FoG_probability'] = closest_pred['probability'] if closest_pred else None
                         
                         if frame.get('FoG') == 1:
                             fog_count += 1
@@ -1047,13 +1049,14 @@ def run_inference():
         session_data = json.load(f)
     
     pose_data = session_data.get('pose_data', [])
-    pred_lookup = {p['timestamp']: p['prediction'] for p in predictions}
+    pred_lookup = {p['timestamp']: {'prediction': p['prediction'], 'probability': p['probability']} for p in predictions}
     fog_count = 0
     
     for frame in pose_data:
         frame_ts = frame['timestamp']
         if frame_ts in pred_lookup:
-            frame['FoG'] = pred_lookup[frame_ts]
+            frame['FoG'] = pred_lookup[frame_ts]['prediction']
+            frame['FoG_probability'] = pred_lookup[frame_ts]['probability']
         else:
             closest_pred = None
             min_diff = float('inf')
@@ -1063,6 +1066,7 @@ def run_inference():
                     min_diff = diff
                     closest_pred = pred
             frame['FoG'] = closest_pred['prediction'] if closest_pred else None
+            frame['FoG_probability'] = closest_pred['probability'] if closest_pred else None
         
         if frame.get('FoG') == 1:
             fog_count += 1

@@ -349,7 +349,7 @@ def process_pose_json_for_inference(json_path):
     
     return keypoints_motion, imu_processed, timestamps, all_landmarks_smoothed, original_frame_count
 
-def draw_pose_skeleton(frame, landmarks, is_positive=False):
+def draw_pose_skeleton(frame, landmarks, is_positive=False, probability=None):
     """Draw pose skeleton on a white background frame using scaled coordinates"""
     # Create white background
     frame.fill(255)
@@ -392,6 +392,32 @@ def draw_pose_skeleton(frame, landmarks, is_positive=False):
         red_overlay = frame.copy()
         red_overlay[:, :] = [0, 0, 255]  # Red in BGR
         frame = cv2.addWeighted(frame, 0.7, red_overlay, 0.3, 0)
+    
+    # Display probability in top right corner
+    if probability is not None:
+        prob_text = f"FoG Prob: {probability:.3f}"
+        # Set text properties
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.8
+        thickness = 2
+        color = (255, 0, 0) if is_positive else (0, 0, 0)  # Red if positive, black otherwise
+        
+        # Get text size to position it properly
+        (text_width, text_height), baseline = cv2.getTextSize(prob_text, font, font_scale, thickness)
+        
+        # Position in top right corner with padding
+        padding = 10
+        x_pos = VIDEO_WIDTH - text_width - padding
+        y_pos = text_height + padding
+        
+        # Draw white background rectangle for better visibility
+        cv2.rectangle(frame, 
+                     (x_pos - 5, y_pos - text_height - 5), 
+                     (x_pos + text_width + 5, y_pos + baseline + 5), 
+                     (255, 255, 255), -1)
+        
+        # Draw text
+        cv2.putText(frame, prob_text, (x_pos, y_pos), font, font_scale, color, thickness)
     
     return frame
 
@@ -512,12 +538,13 @@ def create_video(predictions, all_landmarks, output_path):
         # Get prediction for this frame
         pred = pred_dict.get(frame_idx, None)
         is_positive = pred['prediction'] == 1 if pred else False
+        probability = pred['probability'] if pred else None
         
         # Create frame with white background
         frame = np.ones((VIDEO_HEIGHT, VIDEO_WIDTH, 3), dtype=np.uint8) * 255
         
-        # Draw pose skeleton
-        frame = draw_pose_skeleton(frame, landmarks, is_positive)
+        # Draw pose skeleton with probability
+        frame = draw_pose_skeleton(frame, landmarks, is_positive, probability)
         
         # Write frame
         out.write(frame)
