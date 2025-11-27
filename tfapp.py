@@ -113,24 +113,9 @@ def load_model():
         return False
     
     try:
-        # Load using h5py to check model metadata
-        import h5py
-        
-        with h5py.File(MODEL_PATH, 'r') as f:
-            if 'keras_version' in f.attrs:
-                keras_version = f.attrs['keras_version']
-                if isinstance(keras_version, bytes):
-                    keras_version = keras_version.decode('utf-8')
-                print(f"Model was saved with Keras version: {keras_version}")
-            if 'backend' in f.attrs:
-                backend = f.attrs['backend']
-                if isinstance(backend, bytes):
-                    backend = backend.decode('utf-8')
-                print(f"Model backend: {backend}")
-        
         # Use tf.keras (Keras 3.x bundled with TensorFlow 2.16+)
         # This should handle models saved with Keras 3.8.0 correctly
-        print("Loading model with tf.keras (Keras 3.x)...")
+        print("Loading model...")
         model = tf.keras.models.load_model(MODEL_PATH, compile=False)
         print(f"Model loaded successfully from {MODEL_PATH}")
         
