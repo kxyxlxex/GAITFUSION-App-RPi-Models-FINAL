@@ -676,7 +676,7 @@ if processed_folds > 0:
     # Print results
     print(f"\n{'Metric':<12} {'Mean':<8} {'Std':<8} {'Notes':<20}")
     print(f"{'-'*50}")
-
+    
     # Positive class metrics (only from normal subjects)
     for metric in pos_metrics:
         mean_val = pos_avg[metric]

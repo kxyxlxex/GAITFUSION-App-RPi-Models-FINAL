@@ -85,9 +85,19 @@ def get_pose_estimator():
     return pose_estimator
 
 def imu_callback(device):
-    """Callback when IMU data is received"""
+    """Callback when IMU data is received - applies calibration to gyroscope data"""
     global imu_data, imu_history, imu_recording_buffer, is_recording
     timestamp = datetime.now().timestamp()
+    
+    # Read raw gyroscope values
+    raw_gyro_x = device.get('AsX') or 0.0
+    raw_gyro_y = device.get('AsY') or 0.0
+    raw_gyro_z = device.get('AsZ') or 0.0
+    
+    # Apply calibration (subtract offsets to remove sensor bias)
+    calibrated_gyro_x = raw_gyro_x - IMU_GYRO_CALIBRATION['x']
+    calibrated_gyro_y = raw_gyro_y - IMU_GYRO_CALIBRATION['y']
+    calibrated_gyro_z = raw_gyro_z - IMU_GYRO_CALIBRATION['z']
     
     imu_data = {
         'accel': {
@@ -96,9 +106,9 @@ def imu_callback(device):
             'z': device.get('AccZ') or 0.0
         },
         'gyro': {
-            'x': device.get('AsX') or 0.0,
-            'y': device.get('AsY') or 0.0,
-            'z': device.get('AsZ') or 0.0
+            'x': calibrated_gyro_x,
+            'y': calibrated_gyro_y,
+            'z': calibrated_gyro_z
         }
     }
     
@@ -146,6 +156,14 @@ NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
 NUM_IMU_FEATURES = 3  # 3 gyroscope features (AsX, AsY, AsZ)
 SMOOTHING_WINDOW = 3
 PREDICTION_THRESHOLD = 0.25  # Threshold for binary classification
+
+# IMU Gyroscope Calibration Offsets (calculated from imu_calibration.json)
+# These offsets are subtracted from raw gyroscope readings to remove sensor bias
+IMU_GYRO_CALIBRATION = {
+    'x': -0.1492,  # deg/s
+    'y': -0.1161,  # deg/s
+    'z': -0.1959   # deg/s
+}
 
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
@@ -1442,6 +1460,13 @@ if __name__ == '__main__':
     # Register signal handlers for graceful shutdown
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
+    
+    print("═══ IMU Gyroscope Calibration ═══")
+    print(f"Calibration offsets (from imu_calibration.json):")
+    print(f"  x: {IMU_GYRO_CALIBRATION['x']:+.4f} deg/s")
+    print(f"  y: {IMU_GYRO_CALIBRATION['y']:+.4f} deg/s")
+    print(f"  z: {IMU_GYRO_CALIBRATION['z']:+.4f} deg/s")
+    print("✓ Calibration will be applied to all incoming IMU data\n")
     
     print("Loading hybrid model...")
     if load_model():
