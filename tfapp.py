@@ -1330,43 +1330,90 @@ def connect_imu():
     async def _connect():
         global imu_device
         try:
+            print(f"\n{'='*60}")
+            print(f"Scanning for device: {mac_address}")
+            print(f"{'='*60}")
+            
             ble_device = await bleak.BleakScanner.find_device_by_address(mac_address, timeout=20)
-            if ble_device:
-                imu_device = IMUDevice("IMU1", ble_device, imu_callback)
-                await imu_device.connect()
-                
-                # Wait for connection to stabilize
-                for attempt in range(10):
-                    await asyncio.sleep(0.5)
-                    if is_imu_connected():
-                        break
-                
-                if not is_imu_connected():
-                    return {'status': 'error', 'message': 'Connection timeout'}
-                
-                # Configure IMU output rate to 100Hz (closest to 128Hz training data)
-                # WiT Motion supports: 50, 100, 200 Hz (not 128Hz exactly)
-                # 100Hz is 22% different from 128Hz training data (acceptable)
-                print("\n" + "="*60)
-                print("🔧 Configuring IMU output rate...")
-                print("="*60)
-                rate_success = await imu_device.set_output_rate(100)
-                print("="*60 + "\n")
-                
-                if rate_success:
-                    return {
-                        'status': 'success', 
-                        'message': 'Connected! Configured to 100Hz. PLEASE DISCONNECT AND RECONNECT to apply changes.'
-                    }
-                else:
-                    return {
-                        'status': 'warning', 
-                        'message': 'Connected but rate config may have failed. Try disconnecting and reconnecting.'
-                    }
+            
+            if not ble_device:
+                print(f"✗ Device not found: {mac_address}")
+                return {'status': 'error', 'message': f'Device not found at address {mac_address}. Make sure IMU is powered on and nearby.'}
+            
+            print(f"✓ Device found: {ble_device.name or 'Unknown'} at {mac_address}")
+            
+            # Disconnect any existing connection first
+            if imu_device:
+                print("  → Disconnecting previous connection...")
+                try:
+                    await imu_device.disconnect()
+                except:
+                    pass
+                imu_device = None
+                await asyncio.sleep(1)  # Give time for cleanup
+            
+            # Create new device handler
+            imu_device = IMUDevice("IMU1", ble_device, imu_callback)
+            
+            # Connect with retry logic (in imu_handler.py)
+            await imu_device.connect(max_retries=3)
+            
+            # Wait for connection to stabilize and data to start flowing
+            print("  → Waiting for data stream to stabilize...")
+            for attempt in range(10):
+                await asyncio.sleep(0.5)
+                if is_imu_connected():
+                    break
+            
+            if not is_imu_connected():
+                print("  ✗ Connection established but data not flowing")
+                return {'status': 'error', 'message': 'Connection timeout - device connected but not sending data'}
+            
+            print("  ✓ Data stream active")
+            
+            # Configure IMU output rate to 100Hz (closest to 128Hz training data)
+            # WiT Motion supports: 50, 100, 200 Hz (not 128Hz exactly)
+            # 100Hz is 22% different from 128Hz training data (acceptable)
+            print("\n" + "="*60)
+            print("🔧 Configuring IMU output rate...")
+            print("="*60)
+            rate_success = await imu_device.set_output_rate(100)
+            print("="*60 + "\n")
+            
+            if rate_success:
+                return {
+                    'status': 'success', 
+                    'message': 'Connected! Configured to 100Hz. PLEASE DISCONNECT AND RECONNECT to apply changes.'
+                }
             else:
-                return {'status': 'error', 'message': 'Device not found'}
+                return {
+                    'status': 'warning', 
+                    'message': 'Connected but rate config may have failed. Try disconnecting and reconnecting.'
+                }
+                
+        except ConnectionError as e:
+            print(f"\n✗ Connection failed: {e}")
+            # Clean up
+            if imu_device:
+                try:
+                    await imu_device.disconnect()
+                except:
+                    pass
+                imu_device = None
+            return {'status': 'error', 'message': f'Connection failed: {str(e)}'}
+            
         except Exception as e:
-            return {'status': 'error', 'message': str(e)}
+            print(f"\n✗ Unexpected error: {type(e).__name__}: {e}")
+            import traceback
+            traceback.print_exc()
+            # Clean up
+            if imu_device:
+                try:
+                    await imu_device.disconnect()
+                except:
+                    pass
+                imu_device = None
+            return {'status': 'error', 'message': f'Unexpected error: {str(e)}'}
     
     start_loop()
     try:

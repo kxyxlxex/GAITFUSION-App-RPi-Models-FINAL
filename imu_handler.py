@@ -52,38 +52,101 @@ class IMUDevice:
         """Set device data value"""
         self.device_data[key] = value
     
-    async def connect(self):
-        """Connect to the BLE device and start receiving data"""
-        # Create client from device object
-        self.client = bleak.BleakClient(self.ble_device, timeout=15.0)
+    async def connect(self, max_retries=3):
+        """Connect to the BLE device and start receiving data with retry logic"""
+        device_address = getattr(self.ble_device, 'address', 'unknown')
         
-        await self.client.connect()
-        
-        if not self.client.is_connected:
-            raise ConnectionError("Failed to connect to device")
-        
-        self.is_connected = True
-        device_address = getattr(self.client, 'address', getattr(self.ble_device, 'address', 'unknown'))
-        print(f"Connected to {self.device_name} at {device_address}")
-        
-        # Discover services and characteristics
-        await self._discover_characteristics()
-        
-        # Start notifications
-        if self.read_characteristic:
-            await self.client.start_notify(
-                self.read_characteristic.uuid,
-                self._on_data_received
-            )
-            print("Started notifications")
-        
-        # Start periodic register reads
-        self.is_open = True
-        if self.write_characteristic:
-            self.read_task = asyncio.create_task(self._read_registers_periodically())
-        
-        # Keep connection alive
-        self._connection_task = asyncio.create_task(self._keep_connected())
+        for attempt in range(max_retries):
+            try:
+                print(f"\n{'='*60}")
+                print(f"Connection attempt {attempt + 1}/{max_retries} to {device_address}")
+                print(f"{'='*60}")
+                
+                # Create client from device object with longer timeout
+                self.client = bleak.BleakClient(self.ble_device, timeout=20.0)
+                
+                print("  → Initiating BLE connection...")
+                await self.client.connect()
+                
+                if not self.client.is_connected:
+                    raise ConnectionError("Client reports not connected after connect() call")
+                
+                self.is_connected = True
+                print(f"  ✓ BLE connection established to {device_address}")
+                
+                # Discover services and characteristics
+                print("  → Discovering GATT services and characteristics...")
+                await self._discover_characteristics()
+                print("  ✓ GATT characteristics discovered")
+                
+                # Start notifications
+                if self.read_characteristic:
+                    print("  → Starting BLE notifications...")
+                    await self.client.start_notify(
+                        self.read_characteristic.uuid,
+                        self._on_data_received
+                    )
+                    print("  ✓ Notifications started")
+                
+                # Start periodic register reads
+                self.is_open = True
+                if self.write_characteristic:
+                    print("  → Starting periodic register reads...")
+                    self.read_task = asyncio.create_task(self._read_registers_periodically())
+                    print("  ✓ Register read task started")
+                
+                # Keep connection alive
+                self._connection_task = asyncio.create_task(self._keep_connected())
+                
+                print(f"{'='*60}")
+                print(f"✓ Successfully connected to {self.device_name}")
+                print(f"{'='*60}\n")
+                return  # Success!
+                
+            except asyncio.TimeoutError as e:
+                print(f"  ✗ Connection timeout (attempt {attempt + 1}/{max_retries})")
+                print(f"     Error: {e}")
+                await self._cleanup_failed_connection()
+                if attempt < max_retries - 1:
+                    wait_time = 2 ** attempt  # Exponential backoff: 1s, 2s, 4s
+                    print(f"  → Waiting {wait_time}s before retry...")
+                    await asyncio.sleep(wait_time)
+                else:
+                    raise ConnectionError(f"Connection timeout after {max_retries} attempts. Device may be out of range or already connected to another device.")
+                    
+            except bleak.exc.BleakError as e:
+                print(f"  ✗ BLE error (attempt {attempt + 1}/{max_retries})")
+                print(f"     Error: {e}")
+                await self._cleanup_failed_connection()
+                if attempt < max_retries - 1:
+                    wait_time = 2 ** attempt
+                    print(f"  → Waiting {wait_time}s before retry...")
+                    await asyncio.sleep(wait_time)
+                else:
+                    raise ConnectionError(f"BLE connection failed after {max_retries} attempts: {e}")
+                    
+            except Exception as e:
+                print(f"  ✗ Unexpected error (attempt {attempt + 1}/{max_retries})")
+                print(f"     Error type: {type(e).__name__}")
+                print(f"     Error: {e}")
+                await self._cleanup_failed_connection()
+                if attempt < max_retries - 1:
+                    wait_time = 2 ** attempt
+                    print(f"  → Waiting {wait_time}s before retry...")
+                    await asyncio.sleep(wait_time)
+                else:
+                    raise
+    
+    async def _cleanup_failed_connection(self):
+        """Clean up after a failed connection attempt"""
+        try:
+            if self.client and self.client.is_connected:
+                await self.client.disconnect()
+        except:
+            pass
+        self.client = None
+        self.is_connected = False
+        self.is_open = False
     
     async def _discover_characteristics(self):
         """Discover BLE characteristics"""
