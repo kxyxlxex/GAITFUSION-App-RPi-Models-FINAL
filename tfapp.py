@@ -13,6 +13,8 @@ import asyncio
 import bleak
 from collections import deque
 from imu_handler import IMUDevice
+import signal
+from werkzeug.serving import WSGIRequestHandler
 
 try:
     from libcamera import Transform
@@ -30,6 +32,12 @@ except ImportError:
     print("Warning: TensorFlow not available. Model inference will be disabled.")
 
 app = Flask(__name__)
+
+# Configure request timeout settings to prevent broken pipe
+# Increase timeout for long-running operations
+app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
+app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024  # 500MB
+WSGIRequestHandler.timeout = 300  # 5 minute timeout for requests
 
 mp_pose = mp.solutions.pose
 mp_drawing = mp.solutions.drawing_utils
@@ -407,6 +415,8 @@ def run_inference_on_session(json_path):
     
     n_windows = (n_frames - WINDOW_PTS) // WINDOW_PTS + 1
     processing_status = f"Running FoG inference (0/{n_windows} windows)..."
+    inference_start = time.time()
+    last_status_update = time.time()
     
     for w in range(n_windows):
         start_idx = w * WINDOW_PTS
@@ -448,8 +458,14 @@ def run_inference_on_session(json_path):
                     'prediction': 1 if prob > PREDICTION_THRESHOLD else 0
                 })
             
-            # Update processing status
-            processing_status = f"Running FoG inference ({w+1}/{n_windows} windows)..."
+            # Update processing status FREQUENTLY (every 0.5 seconds) to keep connection alive
+            current_time = time.time()
+            if (current_time - last_status_update) > 0.5:
+                elapsed = current_time - inference_start
+                windows_per_sec = (w + 1) / elapsed if elapsed > 0 else 0
+                eta = (n_windows - w - 1) / windows_per_sec if windows_per_sec > 0 else 0
+                processing_status = f"Running FoG inference ({w+1}/{n_windows} windows, ETA: {eta:.0f}s)"
+                last_status_update = current_time
             
         except Exception as e:
             print(f"Error during inference on window {w}: {e}")
@@ -605,50 +621,78 @@ def process_video_for_pose(video_path):
     fps = cap.get(cv2.CAP_PROP_FPS)
     frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     start_time = time.time()
+    last_status_update = time.time()
+    last_print_time = time.time()
     
     frame_idx = 0
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            
+            # Convert BGR to RGB for MediaPipe
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            
+            # Process with MediaPipe (THIS is when MediaPipe runs - AFTER recording!)
+            results = pose.process(frame_rgb)
+            
+            # Calculate timestamp (use video time or real time)
+            timestamp = start_time + (frame_idx / fps) if fps > 0 else time.time()
+            
+            if results.pose_landmarks:
+                landmark_data = {
+                    'timestamp': timestamp,
+                    'landmarks': []
+                }
+                for landmark in results.pose_landmarks.landmark:
+                    landmark_data['landmarks'].append({
+                        'x': landmark.x,
+                        'y': landmark.y,
+                        'z': landmark.z,
+                        'visibility': landmark.visibility
+                    })
+                pose_data_list.append(landmark_data)
+            
+            frame_idx += 1
+            
+            # Update status FREQUENTLY (every 0.5 seconds) to keep connection alive
+            # This ensures the client's 1-second polling always gets fresh updates
+            current_time = time.time()
+            if (current_time - last_status_update) > 0.5:
+                progress = (frame_idx / frame_count * 100) if frame_count > 0 else 0
+                elapsed = current_time - start_time
+                fps_actual = frame_idx / elapsed if elapsed > 0 else 0
+                processing_status = f"Extracting poses: {frame_idx}/{frame_count} ({progress:.0f}%) - {fps_actual:.1f} fps"
+                last_status_update = current_time
+                
+                # Print to console less frequently (every 5 seconds)
+                if (current_time - last_print_time) > 5.0:
+                    print(f"  Processed {frame_idx}/{frame_count} frames ({progress:.0f}%) @ {fps_actual:.1f} fps")
+                    last_print_time = current_time
+                
+    except KeyboardInterrupt:
+        print("\n  Processing interrupted by user")
+        cap.release()
+        return None, "Processing interrupted"
+    except Exception as e:
+        print(f"\n  Error during pose extraction: {e}")
+        import traceback
+        traceback.print_exc()
+        cap.release()
+        return None, f"Error during pose extraction: {str(e)}"
+    finally:
+        cap.release()
         
-        # Convert BGR to RGB for MediaPipe
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        
-        # Process with MediaPipe (THIS is when MediaPipe runs - AFTER recording!)
-        results = pose.process(frame_rgb)
-        
-        # Calculate timestamp (use video time or real time)
-        timestamp = start_time + (frame_idx / fps) if fps > 0 else time.time()
-        
-        if results.pose_landmarks:
-            landmark_data = {
-                'timestamp': timestamp,
-                'landmarks': []
-            }
-            for landmark in results.pose_landmarks.landmark:
-                landmark_data['landmarks'].append({
-                    'x': landmark.x,
-                    'y': landmark.y,
-                    'z': landmark.z,
-                    'visibility': landmark.visibility
-                })
-            pose_data_list.append(landmark_data)
-        
-        frame_idx += 1
-        if frame_idx % 30 == 0:
-            progress = (frame_idx / frame_count * 100) if frame_count > 0 else 0
-            processing_status = f"Extracting poses: {frame_idx}/{frame_count} ({progress:.0f}%)"
-            print(f"  Processed {frame_idx}/{frame_count} frames...")
-    
-    cap.release()
-    
-    # Release MediaPipe to free memory (important on Pi!)
-    global pose_estimator
-    if pose_estimator is not None:
-        pose_estimator.close()
-        pose_estimator = None
-        print("  Released MediaPipe pose estimator to free memory")
+        # Release MediaPipe to free memory (important on Pi!)
+        global pose_estimator
+        if pose_estimator is not None:
+            try:
+                pose_estimator.close()
+            except:
+                pass
+            pose_estimator = None
+            print("  Released MediaPipe pose estimator to free memory")
     
     print(f"✓ Extracted pose data from {len(pose_data_list)} frames")
     return pose_data_list, None
@@ -683,22 +727,72 @@ def video_capture_worker():
             time.sleep(sleep_time)
 
 def generate_frames():
-    """Generator function for video streaming"""
+    """Generator function for video streaming with broken pipe handling"""
     global current_frame
     while True:
-        with frame_lock:
-            if current_frame is not None:
-                frame = current_frame.copy()
-            else:
-                frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        
-        ret, buffer = cv2.imencode('.jpg', frame)
-        if ret:
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
-        
-        # Throttle to ~15 FPS to reduce CPU load (browser doesn't need 30+ FPS for preview)
-        time.sleep(0.066)
+        try:
+            with frame_lock:
+                if current_frame is not None:
+                    frame = current_frame.copy()
+                else:
+                    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+            
+            ret, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if ret:
+                yield (b'--frame\r\n'
+                       b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+            
+            # Throttle to ~15 FPS to reduce CPU load (browser doesn't need 30+ FPS for preview)
+            time.sleep(0.066)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
+            # Client disconnected - exit gracefully
+            print(f"Client disconnected from video feed: {e}")
+            break
+        except Exception as e:
+            print(f"Error in video streaming: {e}")
+            # Continue trying to stream
+            time.sleep(0.1)
+
+@app.errorhandler(BrokenPipeError)
+def handle_broken_pipe(e):
+    """Handle broken pipe errors gracefully"""
+    print(f"Broken pipe error caught: {e}")
+    return '', 499
+
+@app.errorhandler(ConnectionResetError)
+def handle_connection_reset(e):
+    """Handle connection reset errors gracefully"""
+    print(f"Connection reset error caught: {e}")
+    return '', 499
+
+@app.errorhandler(ConnectionAbortedError)
+def handle_connection_aborted(e):
+    """Handle connection aborted errors gracefully"""
+    print(f"Connection aborted error caught: {e}")
+    return '', 499
+
+@app.route('/heartbeat')
+def heartbeat():
+    """Lightweight heartbeat endpoint to keep connection alive
+    
+    This endpoint is meant to be polled frequently (every 1-2 seconds) during
+    long operations to prevent connection timeouts. Returns minimal data.
+    """
+    try:
+        resp = jsonify({
+            'alive': True,
+            'timestamp': time.time(),
+            'processing': is_processing,
+            'recording': is_recording
+        })
+        resp.headers['Connection'] = 'keep-alive'
+        resp.headers['Keep-Alive'] = 'timeout=300, max=1000'
+        resp.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+        return resp
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        return jsonify({'error': 'connection_closed'}), 499
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 @app.route('/')
 def index():
@@ -707,9 +801,24 @@ def index():
 
 @app.route('/video_feed')
 def video_feed():
-    """Video streaming route"""
-    return Response(generate_frames(),
-                    mimetype='multipart/x-mixed-replace; boundary=frame')
+    """Video streaming route with error handling"""
+    try:
+        return Response(
+            generate_frames(),
+            mimetype='multipart/x-mixed-replace; boundary=frame',
+            headers={
+                'Cache-Control': 'no-cache, no-store, must-revalidate',
+                'Pragma': 'no-cache',
+                'Expires': '0',
+                'Connection': 'close'  # Close connection after response to prevent hanging
+            }
+        )
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
+        print(f"Video feed connection closed: {e}")
+        return '', 499  # Client Closed Request
+    except Exception as e:
+        print(f"Error in video_feed: {e}")
+        return '', 500
 
 @app.route('/start_session', methods=['POST'])
 def start_session():
@@ -985,22 +1094,40 @@ def stop_session():
 
 @app.route('/status', methods=['GET'])
 def get_status():
-    """Get current session status including processing state and results"""
+    """Get current session status including processing state and results
+    
+    This endpoint is polled frequently by the client (every 1 second) to keep
+    the connection alive during long operations and provide real-time updates.
+    """
     global is_recording, is_processing, processing_status, processing_result, output_file, camera, current_frame, model
-    response = {
-        'is_recording': is_recording,
-        'is_processing': is_processing,
-        'processing_status': processing_status,
-        'output_file': output_file,
-        'camera_initialized': camera is not None,
-        'camera_working': camera is not None and current_frame is not None,
-        'model_loaded': model is not None,
-        'imu_connected': is_imu_connected()
-    }
-    # Include results when processing is complete
-    if processing_result is not None:
-        response['result'] = processing_result
-    return jsonify(response)
+    try:
+        response = {
+            'is_recording': is_recording,
+            'is_processing': is_processing,
+            'processing_status': processing_status,
+            'output_file': output_file,
+            'camera_initialized': camera is not None,
+            'camera_working': camera is not None and current_frame is not None,
+            'model_loaded': model is not None,
+            'imu_connected': is_imu_connected(),
+            'timestamp': time.time()  # Add timestamp for heartbeat tracking
+        }
+        # Include results when processing is complete
+        if processing_result is not None:
+            response['result'] = processing_result
+        
+        # Add keep-alive headers to prevent connection timeout
+        resp = jsonify(response)
+        resp.headers['Connection'] = 'keep-alive'
+        resp.headers['Keep-Alive'] = 'timeout=300, max=1000'
+        resp.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+        return resp
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        # Client disconnected - return empty response
+        return jsonify({'error': 'connection_closed'}), 499
+    except Exception as e:
+        print(f"Error in get_status: {e}")
+        return jsonify({'error': str(e)}), 500
 
 @app.route('/get_results', methods=['GET'])
 def get_results():
@@ -1106,31 +1233,46 @@ def run_inference():
 
 @app.route('/api/imu-data')
 def get_imu_data():
-    """Get latest IMU data"""
+    """Get latest IMU data with error handling and keep-alive"""
     global imu_data, imu_history
     
-    if is_imu_connected():
-        return jsonify({
-            'latest': imu_data,
-            'history': {
-                'accel': {
-                    'x': list(imu_history['accel']['x']),
-                    'y': list(imu_history['accel']['y']),
-                    'z': list(imu_history['accel']['z'])
+    try:
+        if is_imu_connected():
+            resp = jsonify({
+                'latest': imu_data,
+                'history': {
+                    'accel': {
+                        'x': list(imu_history['accel']['x']),
+                        'y': list(imu_history['accel']['y']),
+                        'z': list(imu_history['accel']['z'])
+                    },
+                    'gyro': {
+                        'x': list(imu_history['gyro']['x']),
+                        'y': list(imu_history['gyro']['y']),
+                        'z': list(imu_history['gyro']['z'])
+                    },
+                    'timestamps': list(imu_history['timestamps'])
                 },
-                'gyro': {
-                    'x': list(imu_history['gyro']['x']),
-                    'y': list(imu_history['gyro']['y']),
-                    'z': list(imu_history['gyro']['z'])
-                },
-                'timestamps': list(imu_history['timestamps'])
-            }
-        })
-    else:
-        return jsonify({
-            'latest': {'accel': {'x': 0, 'y': 0, 'z': 0}, 'gyro': {'x': 0, 'y': 0, 'z': 0}},
-            'history': {'accel': {'x': [], 'y': [], 'z': []}, 'gyro': {'x': [], 'y': [], 'z': []}, 'timestamps': []}
-        })
+                'timestamp': time.time()
+            })
+        else:
+            resp = jsonify({
+                'latest': {'accel': {'x': 0, 'y': 0, 'z': 0}, 'gyro': {'x': 0, 'y': 0, 'z': 0}},
+                'history': {'accel': {'x': [], 'y': [], 'z': []}, 'gyro': {'x': [], 'y': [], 'z': []}, 'timestamps': []},
+                'timestamp': time.time()
+            })
+        
+        # Add keep-alive headers
+        resp.headers['Connection'] = 'keep-alive'
+        resp.headers['Keep-Alive'] = 'timeout=300, max=1000'
+        resp.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+        return resp
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        # Client disconnected - return empty response
+        return jsonify({'error': 'connection_closed'}), 499
+    except Exception as e:
+        print(f"Error in get_imu_data: {e}")
+        return jsonify({'error': str(e)}), 500
 
 @app.route('/api/imu/scan', methods=['GET'])
 def scan_imu():
@@ -1277,7 +1419,30 @@ def list_sessions():
         'sessions': sessions
     })
 
+def signal_handler(sig, frame):
+    """Handle graceful shutdown on SIGINT/SIGTERM"""
+    print("\n\nShutdown signal received, cleaning up...")
+    close_camera()
+    
+    # Cleanup IMU connection
+    global imu_device, loop
+    if imu_device:
+        async def _cleanup():
+            await imu_device.disconnect()
+        if loop:
+            try:
+                asyncio.run_coroutine_threadsafe(_cleanup(), loop).result(timeout=5)
+            except:
+                pass
+    
+    print("Cleanup complete, exiting...")
+    os._exit(0)
+
 if __name__ == '__main__':
+    # Register signal handlers for graceful shutdown
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+    
     print("Loading hybrid model...")
     if load_model():
         print("✓ Hybrid model loaded successfully")
@@ -1293,9 +1458,19 @@ if __name__ == '__main__':
         print("✓ Async loop started")
         
         print("Starting web server on http://0.0.0.0:5000")
+        print("Note: Using extended timeouts to handle long MediaPipe operations")
         Thread(target=video_capture_worker, daemon=True).start()
         try:
-            app.run(host='0.0.0.0', port=5000, threaded=True, debug=False)
+            # Run with threaded mode and configure for stability
+            app.run(
+                host='0.0.0.0',
+                port=5000,
+                threaded=True,
+                debug=False,
+                use_reloader=False  # Disable reloader to prevent double initialization
+            )
+        except KeyboardInterrupt:
+            print("\nKeyboard interrupt received")
         finally:
             close_camera()
             # Cleanup IMU connection
