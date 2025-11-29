@@ -186,8 +186,8 @@ def plot_first_10_seconds(imu_data, output_path, input_filename):
     num_samples = imu_data['num_samples']
     
     # Calculate how many samples represent PLOT_DURATION seconds
-    # Assuming ~30 Hz sampling rate (300 frames for 10 seconds)
-    expected_samples = int(30 * PLOT_DURATION)
+    # Assuming ~128 Hz sampling rate (1280 frames for 10 seconds)
+    expected_samples = int(128 * PLOT_DURATION)
     
     # If we have more samples, just take first portion
     # Otherwise plot all data
@@ -199,7 +199,7 @@ def plot_first_10_seconds(imu_data, output_path, input_filename):
         actual_duration = PLOT_DURATION
     else:
         samples_to_plot = num_samples
-        actual_duration = min(PLOT_DURATION, num_samples / 30.0)  # Estimate duration
+        actual_duration = min(PLOT_DURATION, num_samples / 128.0)  # Estimate duration
     
     # Create time axis
     time_axis = np.linspace(0, actual_duration, samples_to_plot)

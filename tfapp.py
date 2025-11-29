@@ -153,7 +153,7 @@ MODEL_PATH = 'fog_hybrid_model.h5'
 WINDOW_PTS = 300
 LOWER_BODY_INDICES = [13, 14, 15, 16]
 NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
-NUM_IMU_FEATURES = 3  # 3 gyroscope features (AsX, AsY, AsZ)
+NUM_IMU_FEATURES = 3  # 3 gyroscope features (AsX, AsZ, AsY)
 SMOOTHING_WINDOW = 3
 PREDICTION_THRESHOLD = 0.25  # Threshold for binary classification
 
@@ -320,8 +320,8 @@ def downsample_imu_to_pose_rate(imu_data_list, pose_timestamps):
                 gyro = imu_sample.get('gyro', {})
                 window_samples.append([
                     gyro.get('x', 0.0),
-                    gyro.get('y', 0.0),
-                    gyro.get('z', 0.0)
+                    gyro.get('z', 0.0),
+                    gyro.get('y', 0.0)
                 ])
         
         # Average all samples in the window (or use zeros if no samples)
@@ -339,8 +339,8 @@ def downsample_imu_to_pose_rate(imu_data_list, pose_timestamps):
                     gyro = imu_sample.get('gyro', {})
                     nearest_gyro = [
                         gyro.get('x', 0.0),
-                        gyro.get('y', 0.0),
-                        gyro.get('z', 0.0)
+                        gyro.get('z', 0.0),
+                        gyro.get('y', 0.0)
                     ]
             downsampled.append(nearest_gyro)
     
