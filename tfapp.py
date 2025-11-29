@@ -721,7 +721,7 @@ def video_capture_worker():
     
     frame_interval = 1.0 / 30
     frames_recorded = 0
-    MAX_FRAMES = 300  # 10 seconds at 30 FPS
+    MAX_FRAMES = 330  # 11 seconds at 30 FPS
     
     while True:
         loop_start = time.time()
@@ -737,7 +737,7 @@ def video_capture_worker():
                         video_writer.write(frame_bgr)
                         frames_recorded += 1
                         
-                        # Auto-stop at 300 frames (10 seconds)
+                        # Auto-stop at 330 frames (11 seconds)
                         if frames_recorded >= MAX_FRAMES:
                             print(f"\n✓ Reached {MAX_FRAMES} frames - auto-stopping recording")
                             is_recording = False

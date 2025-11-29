@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """
-Process mp_test*.json files using TensorFlow Keras hybrid model on Kaggle.
+Process mp_test*.json files using TensorFlow Keras hybrid model.
 Outputs prediction percentages and generates videos with pose skeletons.
 Red flash indicates positive predictions (FoG detected).
 
-IMPORTANT: Update the following paths for your Kaggle environment:
-- MODEL_PATH: Path to your fog_hybrid_model.h5 file
-- OUTPUT_VIDEO_DIR: Where to save output videos
-- json_pattern: Pattern to find mp_test*.json files
+Usage:
+  python process_test_files_kaggle.py
+
+Input:
+  - mp_test*.json files from system_level_test_runs/ (pose data)
+  - imu_test*.json files from system_level_test_runs/ (IMU data)
+  - fog_hybrid_model.h5 (hybrid model)
+
+Output:
+  - MP4 videos in output_videos/ with pose skeletons and red FoG flashes
+  - Console output with statistics
 """
 
 import json
@@ -44,19 +51,20 @@ POSE_CONNECTIONS = [
 ]
 
 # Model configuration (matching tfapp.py - hybrid model)
-MODEL_PATH = '/kaggle/input/process-test-files-kaggle/fog_hybrid_model.h5'
+MODEL_PATH = 'fog_hybrid_model.h5'  # Local path
+TEST_DATA_DIR = 'system_level_test_runs'  # Where mp_test*.json files are
 WINDOW_PTS = 300  # 10 seconds at 30Hz
 LOWER_BODY_INDICES = [13, 14, 15, 16]  # left_knee, right_knee, left_ankle, right_ankle
 NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
 NUM_IMU_FEATURES = 3  # 3 gyroscope features (AsX, AsY, AsZ)
 SMOOTHING_WINDOW = 3
-THRESHOLD = 0.75
+THRESHOLD = 0.25  # Updated to match tfapp.py threshold
 
 # Video settings (match ViTPose training dimensions)
 VIDEO_WIDTH = 1280
 VIDEO_HEIGHT = 720
 VIDEO_FPS = 30
-OUTPUT_VIDEO_DIR = '/kaggle/working/videos'
+OUTPUT_VIDEO_DIR = 'output_videos'  # Local output directory
 
 # Coordinate conversion: MediaPipe (normalized 0-1) -> ViTPose (pixel coordinates)
 # ViTPose format: (x, y) - verified from videomodel.cpp line 172: x, y = keypoints[idx][0], keypoints[idx][1]
@@ -576,20 +584,25 @@ def main():
         print("Failed to load model. Exiting.")
         return
     
-    # Find mp_test*.json files
-    dataset_path = '/kaggle/input/process-test-files-kaggle'
+    # Find mp_test*.json files in system_level_test_runs/
     test_files = []
     
-    # Check for mp_test2-15.json files
-    for num in range(2, 16):
-        json_file = os.path.join(dataset_path, f'mp_test{num}.json')
-        if os.path.exists(json_file):
-            test_files.append(json_file)
+    if os.path.exists(TEST_DATA_DIR):
+        print(f"Searching for mp_test*.json files in {TEST_DATA_DIR}/...")
+        
+        # Find all mp_test*.json files
+        import glob
+        test_files = sorted(glob.glob(os.path.join(TEST_DATA_DIR, 'mp_test*.json')))
+        
+        if test_files:
+            print(f"Found {len(test_files)} test file(s):")
+            for tf in test_files:
+                print(f"  - {os.path.basename(tf)}")
         else:
-            print(f"Warning: {json_file} not found")
-    
-    if not test_files:
-        print("No mp_test*.json files found.")
+            print(f"No mp_test*.json files found in {TEST_DATA_DIR}/")
+            return
+    else:
+        print(f"Error: {TEST_DATA_DIR}/ directory not found!")
         return
     
     print(f"\nFound {len(test_files)} test file(s).\n")
