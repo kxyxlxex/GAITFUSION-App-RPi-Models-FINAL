@@ -717,9 +717,11 @@ def process_video_for_pose(video_path):
 
 def video_capture_worker():
     """Worker thread for continuous video preview and recording"""
-    global current_frame, video_writer, is_recording
+    global current_frame, video_writer, is_recording, output_file, video_file, imu_file, imu_recording_buffer
     
     frame_interval = 1.0 / 30
+    frames_recorded = 0
+    MAX_FRAMES = 300  # 10 seconds at 30 FPS
     
     while True:
         loop_start = time.time()
@@ -733,8 +735,60 @@ def video_capture_worker():
                 if is_recording and video_writer is not None:
                     try:
                         video_writer.write(frame_bgr)
+                        frames_recorded += 1
+                        
+                        # Auto-stop at 300 frames (10 seconds)
+                        if frames_recorded >= MAX_FRAMES:
+                            print(f"\n✓ Reached {MAX_FRAMES} frames - auto-stopping recording")
+                            is_recording = False
+                            
+                            # Copy IMU buffer before clearing
+                            imu_buffer_copy = list(imu_recording_buffer)
+                            
+                            # Stop video writer
+                            try:
+                                video_writer.release()
+                                video_writer = None
+                                print(f"✓ Video saved: {video_file}")
+                            except Exception as e:
+                                print(f"Error stopping video recording: {e}")
+                                video_writer = None
+                            
+                            # Save IMU data to separate file
+                            if imu_file and imu_buffer_copy:
+                                try:
+                                    import json
+                                    with open(imu_file, 'w') as f:
+                                        json.dump({'imu_data': imu_buffer_copy}, f, indent=2)
+                                    print(f"✓ IMU data saved: {imu_file} ({len(imu_buffer_copy)} samples)")
+                                except Exception as e:
+                                    print(f"Error saving IMU data: {e}")
+                            
+                            # Check video file exists
+                            if video_file and os.path.exists(video_file):
+                                # Start background processing thread with IMU data
+                                vid_file = video_file
+                                out_file = output_file
+                                output_file = None
+                                video_file = None
+                                imu_file = None
+                                frames_recorded = 0
+                                
+                                from threading import Thread
+                                global is_processing, processing_status, processing_result
+                                is_processing = True
+                                processing_status = "Stopping video recording..."
+                                processing_result = None
+                                
+                                Thread(target=process_video_background, args=(vid_file, out_file, imu_buffer_copy), daemon=True).start()
+                                print("✓ Background processing started")
+                            else:
+                                print(f"✗ Video file not found: {video_file}")
+                                frames_recorded = 0
                     except Exception as e:
                         print(f"Error writing video frame: {e}")
+                else:
+                    frames_recorded = 0  # Reset counter when not recording
             
             with frame_lock:
                 current_frame = frame_bgr
@@ -788,29 +842,6 @@ def handle_connection_aborted(e):
     """Handle connection aborted errors gracefully"""
     print(f"Connection aborted error caught: {e}")
     return '', 499
-
-@app.route('/heartbeat')
-def heartbeat():
-    """Lightweight heartbeat endpoint to keep connection alive
-    
-    This endpoint is meant to be polled frequently (every 1-2 seconds) during
-    long operations to prevent connection timeouts. Returns minimal data.
-    """
-    try:
-        resp = jsonify({
-            'alive': True,
-            'timestamp': time.time(),
-            'processing': is_processing,
-            'recording': is_recording
-        })
-        resp.headers['Connection'] = 'keep-alive'
-        resp.headers['Keep-Alive'] = 'timeout=300, max=1000'
-        resp.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
-        return resp
-    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-        return jsonify({'error': 'connection_closed'}), 499
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
 
 @app.route('/')
 def index():
@@ -1128,7 +1159,7 @@ def get_status():
             'camera_working': camera is not None and current_frame is not None,
             'model_loaded': model is not None,
             'imu_connected': is_imu_connected(),
-            'timestamp': time.time()  # Add timestamp for heartbeat tracking
+            'timestamp': time.time()
         }
         # Include results when processing is complete
         if processing_result is not None:

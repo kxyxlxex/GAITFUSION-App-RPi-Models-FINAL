@@ -13,6 +13,9 @@ ENV/
 output/
 *.json
 
+# Test data
+system_level_test_runs/
+
 # IDE
 .vscode/
 .idea/

@@ -239,8 +239,7 @@
             </div>
 
             <div class="controls">
-                <button id="startBtn" class="btn btn-start" onclick="startSession()">Start Session</button>
-                <button id="stopBtn" class="btn btn-stop" onclick="stopSession()" disabled>Stop Session</button>
+                <button id="startBtn" class="btn btn-start" onclick="startSession()">Start 10-Second Session</button>
             </div>
 
             <div class="status">
@@ -291,9 +290,9 @@
                 <h3>📋 Instructions</h3>
                 <ul>
                     <li><strong>Step 1:</strong> Click "Scan & Connect IMU" to connect to your WiT IMU device via Bluetooth</li>
-                    <li><strong>Step 2:</strong> Click "Start Session" to begin recording video and IMU data</li>
+                    <li><strong>Step 2:</strong> Click "Start 10-Second Session" to begin recording</li>
+                    <li>Recording <strong>automatically stops at 300 frames (10 seconds @ 30fps)</strong></li>
                     <li>The video stream shows a live preview (pose estimation runs AFTER recording)</li>
-                    <li>Click "Stop Session" when done - processing will begin automatically</li>
                     <li><strong>After recording:</strong> MediaPipe extracts poses → Hybrid model runs inference with pose + IMU data</li>
                     <li>Output files saved in <code>output/</code>: JSON (pose + IMU + FoG data) + MP4 (video) + IMU data file</li>
                 </ul>
@@ -305,9 +304,6 @@
 
     <script>
         let statusCheckInterval;
-        let heartbeatInterval;
-        let lastHeartbeatTime = Date.now();
-        let connectionWarningShown = false;
 
         function showNotification(message, type = 'info') {
             const notification = document.getElementById('notification');
@@ -316,35 +312,6 @@
             setTimeout(() => {
                 notification.classList.remove('show');
             }, 3000);
-        }
-
-        // Start heartbeat to keep connection alive during long operations
-        function startHeartbeat() {
-            if (!heartbeatInterval) {
-                heartbeatInterval = setInterval(async () => {
-                    try {
-                        const response = await fetch('/heartbeat', {
-                            signal: AbortSignal.timeout(5000) // 5 second timeout
-                        });
-                        const data = await response.json();
-                        lastHeartbeatTime = Date.now();
-                        connectionWarningShown = false;
-                    } catch (error) {
-                        const timeSinceLastBeat = Date.now() - lastHeartbeatTime;
-                        if (timeSinceLastBeat > 10000 && !connectionWarningShown) {
-                            console.warn('Connection may be unstable - heartbeat failed');
-                            connectionWarningShown = true;
-                        }
-                    }
-                }, 2000); // Heartbeat every 2 seconds
-            }
-        }
-
-        function stopHeartbeat() {
-            if (heartbeatInterval) {
-                clearInterval(heartbeatInterval);
-                heartbeatInterval = null;
-            }
         }
 
         async function scanAndConnect() {
@@ -438,13 +405,11 @@
                 
                 if (response.ok && data.status === 'success') {
                     document.getElementById('startBtn').disabled = true;
-                    document.getElementById('stopBtn').disabled = false;
-                    document.getElementById('statusValue').textContent = 'Recording';
+                    document.getElementById('statusValue').textContent = 'Recording (auto-stops at 10s)';
                     document.getElementById('statusValue').classList.add('recording');
                     document.getElementById('outputFile').textContent = data.output_file.split('/').pop();
-                    showNotification('Session started successfully!', 'success');
+                    showNotification('Recording started! Will auto-stop at 300 frames (10s)', 'success');
                     startStatusCheck();
-                    startHeartbeat(); // Start heartbeat to keep connection alive
                 } else {
                     showNotification(data.message || 'Failed to start session', 'error');
                 }
@@ -453,72 +418,6 @@
             }
         }
 
-        async function stopSession() {
-            try {
-                // Disable both buttons during processing
-                document.getElementById('startBtn').disabled = true;
-                document.getElementById('stopBtn').disabled = true;
-                document.getElementById('statusValue').textContent = 'Processing...';
-                document.getElementById('statusValue').classList.remove('recording');
-                document.getElementById('statusValue').classList.add('processing');
-                
-                // Show processing row
-                document.getElementById('processingRow').style.display = 'flex';
-                document.getElementById('processingStatus').textContent = 'Stopping recording...';
-                
-                // Keep heartbeat running during processing (important!)
-                // Start polling for processing status
-                startProcessingCheck();
-                
-                const response = await fetch('/stop_session', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    }
-                });
-
-                const data = await response.json();
-                
-                // Stop polling
-                stopProcessingCheck();
-                
-                // Hide processing row
-                document.getElementById('processingRow').style.display = 'none';
-                document.getElementById('statusValue').classList.remove('processing');
-                
-                if (response.ok && data.status === 'success') {
-                    document.getElementById('startBtn').disabled = false;
-                    document.getElementById('stopBtn').disabled = true;
-                    document.getElementById('statusValue').textContent = 'Idle';
-                    
-                    if (data.output_file) {
-                        document.getElementById('outputFile').textContent = data.output_file.split('/').pop();
-                        const message = `Session saved: ${data.output_file.split('/').pop()} (${data.frames_recorded} frames)`;
-                        showNotification(message, 'success');
-                    } else {
-                        showNotification('Session stopped', 'info');
-                    }
-                    stopStatusCheck();
-                    stopHeartbeat(); // Stop heartbeat when idle
-                } else {
-                    document.getElementById('startBtn').disabled = false;
-                    document.getElementById('stopBtn').disabled = true;
-                    document.getElementById('statusValue').textContent = 'Error';
-                    showNotification(data.message || 'Failed to stop session', 'error');
-                    stopHeartbeat(); // Stop heartbeat on error
-                }
-            } catch (error) {
-                stopProcessingCheck();
-                document.getElementById('processingRow').style.display = 'none';
-                document.getElementById('statusValue').classList.remove('processing');
-                document.getElementById('startBtn').disabled = false;
-                document.getElementById('stopBtn').disabled = true;
-                document.getElementById('statusValue').textContent = 'Error';
-                showNotification('Error stopping session: ' + error.message, 'error');
-                stopHeartbeat(); // Stop heartbeat on error
-            }
-        }
-        
         let processingCheckInterval;
         
         function startProcessingCheck() {
@@ -655,9 +554,8 @@
                         document.getElementById('processingRow').style.display = 'none';
                     }
                     
-                    if (!data.is_recording && !data.is_processing && document.getElementById('statusValue').textContent === 'Recording') {
+                    if (!data.is_recording && !data.is_processing && document.getElementById('statusValue').classList.contains('recording')) {
                         document.getElementById('startBtn').disabled = false;
-                        document.getElementById('stopBtn').disabled = true;
                         document.getElementById('statusValue').textContent = 'Idle';
                         document.getElementById('statusValue').classList.remove('recording');
                         stopStatusCheck();
@@ -673,8 +571,6 @@
                 clearInterval(statusCheckInterval);
                 statusCheckInterval = null;
             }
-            // Also stop heartbeat when status checks stop
-            stopHeartbeat();
         }
 
         function updateCameraStatus(data) {
@@ -724,23 +620,19 @@
                     
                     if (data.is_recording) {
                         document.getElementById('startBtn').disabled = true;
-                        document.getElementById('stopBtn').disabled = false;
-                        document.getElementById('statusValue').textContent = 'Recording';
+                        document.getElementById('statusValue').textContent = 'Recording (auto-stops at 10s)';
                         document.getElementById('statusValue').classList.add('recording');
                         if (data.output_file) {
                             document.getElementById('outputFile').textContent = data.output_file.split('/').pop();
                         }
                         startStatusCheck();
-                        startHeartbeat(); // Start heartbeat if already recording
                     } else if (data.is_processing) {
                         document.getElementById('startBtn').disabled = true;
-                        document.getElementById('stopBtn').disabled = true;
                         document.getElementById('statusValue').textContent = 'Processing...';
                         document.getElementById('statusValue').classList.add('processing');
                         document.getElementById('processingRow').style.display = 'flex';
                         document.getElementById('processingStatus').textContent = data.processing_status || 'Processing...';
                         startStatusCheck();
-                        startHeartbeat(); // Start heartbeat if already processing
                     }
                 })
                 .catch(error => {
@@ -761,15 +653,6 @@
                             if (data.is_processing) {
                                 document.getElementById('processingRow').style.display = 'flex';
                                 document.getElementById('processingStatus').textContent = data.processing_status || 'Processing...';
-                            }
-                            // Ensure heartbeat is running during long operations
-                            if (!heartbeatInterval) {
-                                startHeartbeat();
-                            }
-                        } else {
-                            // Stop heartbeat when idle
-                            if (heartbeatInterval) {
-                                stopHeartbeat();
                             }
                         }
                     })
