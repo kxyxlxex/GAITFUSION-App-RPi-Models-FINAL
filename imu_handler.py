@@ -3,7 +3,6 @@ IMU Handler for BWT901BLE5.0 using bleak directly
 Handles Bluetooth Low Energy communication with WitMotion IMU devices
 """
 import asyncio
-import struct
 import bleak
 from typing import Optional, Callable, Dict, Any
 
@@ -41,7 +40,6 @@ class IMUDevice:
         self.write_characteristic = None
         
         # Background tasks
-        self.read_task = None
         self._connection_task = None
         
     def get(self, key: str):
@@ -56,44 +54,39 @@ class IMUDevice:
         """Connect to the BLE device and start receiving data with retry logic"""
         device_address = getattr(self.ble_device, 'address', 'unknown')
         
-        for attempt in range(max_retries):
+        for attempt in range(max_retries): 
             try:
-                print(f"\n{'='*60}")
+                print(f"\n{'='*60}") # start a connection attempt
                 print(f"Connection attempt {attempt + 1}/{max_retries} to {device_address}")
                 print(f"{'='*60}")
                 
-                # Create client from device object with longer timeout
                 self.client = bleak.BleakClient(self.ble_device, timeout=20.0)
-                
+                # attempts to create a client with 20 second timeout
                 print("  → Initiating BLE connection...")
                 await self.client.connect()
                 
-                if not self.client.is_connected:
+                if not self.client.is_connected: # DIDN'T CONNECT SUCCESSFULLY
                     raise ConnectionError("Client reports not connected after connect() call")
                 
                 self.is_connected = True
                 print(f"  ✓ BLE connection established to {device_address}")
                 
-                # Discover services and characteristics
-                print("  → Discovering GATT services and characteristics...")
+                # Discover characteristics
+                print("  Discovering GATT services and characteristics...")
                 await self._discover_characteristics()
                 print("  ✓ GATT characteristics discovered")
                 
                 # Start notifications
                 if self.read_characteristic:
-                    print("  → Starting BLE notifications...")
+                    print("  → Starting BLE notifications...") # turns on notifications, getting all IMU data
                     await self.client.start_notify(
-                        self.read_characteristic.uuid,
-                        self._on_data_received
+                        self.read_characteristic.uuid, # 
+                        self._on_data_received # callback function, data is received! 
                     )
                     print("  ✓ Notifications started")
                 
-                # Start periodic register reads
+                # Connection is now open
                 self.is_open = True
-                if self.write_characteristic:
-                    print("  → Starting periodic register reads...")
-                    self.read_task = asyncio.create_task(self._read_registers_periodically())
-                    print("  ✓ Register read task started")
                 
                 # Keep connection alive
                 self._connection_task = asyncio.create_task(self._keep_connected())
@@ -168,8 +161,7 @@ class IMUDevice:
         
         if not self.read_characteristic:
             raise ValueError("Read characteristic not found")
-        if not self.write_characteristic:
-            raise ValueError("Write characteristic not found")
+        # Write characteristic is optional - only needed for configuration
     
     async def disconnect(self):
         """Disconnect from the device"""
@@ -182,22 +174,17 @@ class IMUDevice:
             except asyncio.CancelledError:
                 pass
         
-        if self.read_task:
-            self.read_task.cancel()
-            try:
-                await self.read_task
-            except asyncio.CancelledError:
-                pass
-        
-        if self.client and self.is_connected:
+        # Save reference to avoid race condition
+        client = self.client
+        if client and self.is_connected:
             if self.read_characteristic:
                 try:
-                    await self.client.stop_notify(self.read_characteristic.uuid)
+                    await client.stop_notify(self.read_characteristic.uuid)
                 except Exception as e:
                     print(f"Error stopping notifications: {e}")
             
             try:
-                await self.client.disconnect()
+                await client.disconnect()
             except Exception as e:
                 print(f"Error disconnecting: {e}")
             
@@ -205,7 +192,7 @@ class IMUDevice:
             print("Disconnected from device")
     
     async def _keep_connected(self):
-        """Keep the connection alive and monitor status"""
+        """Keep monitoring connection status"""
         try:
             while self.is_open:
                 if self.client:
@@ -219,18 +206,16 @@ class IMUDevice:
     
     def _on_data_received(self, sender, data: bytearray):
         """Handle incoming BLE notification data"""
-        # Process raw bytes
+        # Process bytes, fill up to 20 
         for byte in data:
             self.temp_bytes.append(byte)
-            
-            # Check for packet header (0x55)
+            # 0x55 is the packet header
             if len(self.temp_bytes) == 1 and self.temp_bytes[0] != 0x55:
                 self.temp_bytes.pop(0)
                 continue
-            
-            # Check for valid packet type (0x61 for accel/gyro, 0x71 for other)
-            if len(self.temp_bytes) == 2 and self.temp_bytes[1] not in (0x61, 0x71):
-                self.temp_bytes.pop(0)
+            # Check for valid packet type (0x61 for accel/gyro)
+            if len(self.temp_bytes) == 2 and self.temp_bytes[1] != 0x61:
+                self.temp_bytes.clear()  # Clear entire buffer to resync
                 continue
             
             # Process complete packet (20 bytes)
@@ -241,50 +226,17 @@ class IMUDevice:
     def _process_packet(self, packet: list):
         """Process a complete data packet"""
         if packet[1] == 0x61:
-            # Accelerometer and Gyroscope data
-            ax = self._get_signed_int16((packet[3] << 8) | packet[2]) / 32768.0 * 16.0
-            ay = self._get_signed_int16((packet[5] << 8) | packet[4]) / 32768.0 * 16.0
-            az = self._get_signed_int16((packet[7] << 8) | packet[6]) / 32768.0 * 16.0
+            # Gyroscope data only
             gx = self._get_signed_int16((packet[9] << 8) | packet[8]) / 32768.0 * 2000.0
             gy = self._get_signed_int16((packet[11] << 8) | packet[10]) / 32768.0 * 2000.0
             gz = self._get_signed_int16((packet[13] << 8) | packet[12]) / 32768.0 * 2000.0
-            ang_x = self._get_signed_int16((packet[15] << 8) | packet[14]) / 32768.0 * 180.0
-            ang_y = self._get_signed_int16((packet[17] << 8) | packet[16]) / 32768.0 * 180.0
-            ang_z = self._get_signed_int16((packet[19] << 8) | packet[18]) / 32768.0 * 180.0
             
-            self.set("AccX", round(ax, 3))
-            self.set("AccY", round(ay, 3))
-            self.set("AccZ", round(az, 3))
             self.set("AsX", round(gx, 3))
             self.set("AsY", round(gy, 3))
             self.set("AsZ", round(gz, 3))
-            self.set("AngX", round(ang_x, 3))
-            self.set("AngY", round(ang_y, 3))
-            self.set("AngZ", round(ang_z, 3))
             
             # Call callback with this device instance
             self.callback(self)
-        
-        elif packet[1] == 0x71:
-            # Magnetic field or quaternion data
-            if packet[2] == 0x3A:
-                # Magnetic field
-                hx = self._get_signed_int16((packet[5] << 8) | packet[4]) / 120.0
-                hy = self._get_signed_int16((packet[7] << 8) | packet[6]) / 120.0
-                hz = self._get_signed_int16((packet[9] << 8) | packet[8]) / 120.0
-                self.set("HX", round(hx, 3))
-                self.set("HY", round(hy, 3))
-                self.set("HZ", round(hz, 3))
-            elif packet[2] == 0x51:
-                # Quaternion
-                q0 = self._get_signed_int16((packet[5] << 8) | packet[4]) / 32768.0
-                q1 = self._get_signed_int16((packet[7] << 8) | packet[6]) / 32768.0
-                q2 = self._get_signed_int16((packet[9] << 8) | packet[8]) / 32768.0
-                q3 = self._get_signed_int16((packet[11] << 8) | packet[10]) / 32768.0
-                self.set("Q0", round(q0, 5))
-                self.set("Q1", round(q1, 5))
-                self.set("Q2", round(q2, 5))
-                self.set("Q3", round(q3, 5))
     
     @staticmethod
     def _get_signed_int16(num: int) -> int:
@@ -292,40 +244,6 @@ class IMUDevice:
         if num >= 2**15:
             num -= 2**16
         return num
-    
-    async def _read_registers_periodically(self):
-        """Periodically read registers to trigger data updates"""
-        await asyncio.sleep(3)  # Wait for connection to stabilize
-        
-        while self.is_open and self.is_connected:
-            try:
-                # Read magnetic field register (0x3A)
-                await self._read_register(0x3A)
-                await asyncio.sleep(0.1)
-                
-                # Read quaternion register (0x51)
-                await self._read_register(0x51)
-                await asyncio.sleep(0.1)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                if self.is_open:
-                    print(f"Error reading registers: {e}")
-                break
-    
-    async def _read_register(self, reg_addr: int):
-        """Read a register from the device"""
-        if not self.client or not self.is_connected:
-            return
-        
-        # Format: 0xFF, 0xAA, 0x27, reg_addr, 0x00
-        cmd = bytes([0xFF, 0xAA, 0x27, reg_addr, 0x00])
-        
-        try:
-            await self.client.write_gatt_char(self.write_characteristic.uuid, cmd)
-        except Exception as e:
-            if self.is_open:
-                print(f"Error writing to device: {e}")
     
     async def write_register(self, reg_addr: int, value: int):
         """Write to a register (requires unlock first)"""
@@ -342,17 +260,11 @@ class IMUDevice:
     
     async def set_output_rate(self, rate_hz: int = 100):
         """Set IMU output rate (requires unlock first)
-        
-        Args:
-            rate_hz: Desired output rate in Hz
-                     Common rates: 0.2Hz, 0.5Hz, 1Hz, 2Hz, 5Hz, 10Hz, 20Hz, 50Hz, 100Hz, 200Hz
-        
-        Note: 100Hz is closest practical rate to 128Hz training data
-              Model was trained on 128Hz, but 100Hz is only 22% off (acceptable)
-              Higher rates drain battery faster but provide better data for FoG detection
+        100Hz is closest practical rate to 128Hz training data, model was trained on 128Hz, but 100Hz 
+        is very close. 
         """
         if not self.client or not self.is_connected:
-            print("⚠️  Cannot set rate: not connected")
+            print("Cannot set rate: not connected")
             return False
         
         # Map Hz to register value (based on WitMotion protocol)
@@ -369,7 +281,7 @@ class IMUDevice:
         try:
             print(f"📡 Configuring IMU to {rate_hz}Hz...")
             
-            # Unlock configuration (required before writing)
+            # Unlock configuration, send the unlock command
             print("  1. Unlocking configuration...")
             unlock_cmd = bytes([0xFF, 0xAA, 0x69, 0x88, 0xB5])
             await self.client.write_gatt_char(self.write_characteristic.uuid, unlock_cmd)
@@ -381,14 +293,14 @@ class IMUDevice:
             await self.client.write_gatt_char(self.write_characteristic.uuid, rate_cmd)
             await asyncio.sleep(0.2)
             
-            # Save configuration
+            # Save configuration using the save command
             print("  3. Saving configuration...")
             save_cmd = bytes([0xFF, 0xAA, 0x00, 0x00, 0x00])
             await self.client.write_gatt_char(self.write_characteristic.uuid, save_cmd)
             await asyncio.sleep(0.5)  # Give it time to save and apply
             
             print(f"✅ IMU configured to {rate_hz}Hz")
-            print(f"⚠️  NOTE: You may need to DISCONNECT and RECONNECT for changes to take full effect")
+            print(f"NOTE:  don't forget to DISCONNECT + RECONNECT!!")
             return True
             
         except Exception as e:
