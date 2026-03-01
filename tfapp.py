@@ -16,20 +16,8 @@ from imu_handler import IMUDevice
 import signal
 from werkzeug.serving import WSGIRequestHandler
 
-try:
-    from libcamera import Transform
-    HAS_TRANSFORM = True
-except ImportError:
-    HAS_TRANSFORM = False
-
-try:
-    import tensorflow as tf
-    # TensorFlow 2.16+ includes Keras 3.x by default (tf.keras)
-    # The model was saved with Keras 3.8.0, so we need TF 2.16+
-    TF_AVAILABLE = True
-except ImportError:
-    TF_AVAILABLE = False
-    print("Warning: TensorFlow not available. Model inference will be disabled.")
+from libcamera import Transform
+import tensorflow as tf
 
 app = Flask(__name__)
 
@@ -59,12 +47,12 @@ video_file = None
 imu_file = None  # IMU data file
 video_writer = None
 processing_result = None  # Store results when background processing completes
+camera_config_info = None  # {'name': str, 'resolution': (w, h)} - which config worked
 
 # IMU device and data
 imu_device = None
-imu_data = {'accel': {'x': 0.0, 'y': 0.0, 'z': 0.0}, 'gyro': {'x': 0.0, 'y': 0.0, 'z': 0.0}}
+imu_data = {'gyro': {'x': 0.0, 'y': 0.0, 'z': 0.0}}
 imu_history = {
-    'accel': {'x': deque(maxlen=200), 'y': deque(maxlen=200), 'z': deque(maxlen=200)},
     'gyro': {'x': deque(maxlen=200), 'y': deque(maxlen=200), 'z': deque(maxlen=200)},
     'timestamps': deque(maxlen=200)
 }
@@ -100,11 +88,6 @@ def imu_callback(device):
     calibrated_gyro_z = raw_gyro_z - IMU_GYRO_CALIBRATION['z']
     
     imu_data = {
-        'accel': {
-            'x': device.get('AccX') or 0.0,
-            'y': device.get('AccY') or 0.0,
-            'z': device.get('AccZ') or 0.0
-        },
         'gyro': {
             'x': calibrated_gyro_x,
             'y': calibrated_gyro_y,
@@ -112,9 +95,6 @@ def imu_callback(device):
         }
     }
     
-    imu_history['accel']['x'].append(imu_data['accel']['x'])
-    imu_history['accel']['y'].append(imu_data['accel']['y'])
-    imu_history['accel']['z'].append(imu_data['accel']['z'])
     imu_history['gyro']['x'].append(imu_data['gyro']['x'])
     imu_history['gyro']['y'].append(imu_data['gyro']['y'])
     imu_history['gyro']['z'].append(imu_data['gyro']['z'])
@@ -124,7 +104,6 @@ def imu_callback(device):
     if is_recording:
         imu_recording_buffer.append({
             'timestamp': timestamp,
-            'accel': imu_data['accel'].copy(),
             'gyro': imu_data['gyro'].copy()
         })
 
@@ -186,7 +165,7 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 def close_camera():
     """Safely close camera"""
-    global camera
+    global camera, camera_config_info
     if camera:
         try:
             camera.stop()
@@ -197,14 +176,11 @@ def close_camera():
         except:
             pass
         camera = None
+        camera_config_info = None
 
 def load_model():
     """Load Keras model (.h5) using TensorFlow's Keras 3.x (tf.keras)"""
     global model
-    if not TF_AVAILABLE:
-        print("TensorFlow not available - model inference disabled")
-        return False
-    
     print(f"TensorFlow version: {tf.__version__}")
     print(f"Keras version (tf.keras): {tf.keras.__version__}")
     
@@ -499,7 +475,7 @@ def run_inference_on_session(json_path):
 
 def init_camera():
     """Initialize Raspberry Pi Camera Module"""
-    global camera
+    global camera, camera_config_info
     close_camera()
     time.sleep(1.0)
     
@@ -526,26 +502,25 @@ def init_camera():
         configs.append(("default preview config", lambda: camera.create_preview_configuration()))
         
         # Third: try with explicit sizes that IMX708 supports well
-        if HAS_TRANSFORM:
-            configs.extend([
-                ("1280x720 RGB888 with transform", lambda: camera.create_video_configuration(
-                    main={"size": (1280, 720), "format": "RGB888"},
-                    transform=Transform(0)
-                )),
-                ("640x480 RGB888 with transform", lambda: camera.create_video_configuration(
-                    main={"size": (640, 480), "format": "RGB888"},
-                    transform=Transform(0)
-                )),
-                ("640x480 XRGB8888 with transform", lambda: camera.create_video_configuration(
-                    main={"size": (640, 480), "format": "XRGB8888"},
-                    transform=Transform(0)
-                )),
-                ("640x480 with transform", lambda: camera.create_video_configuration(
-                    main={"size": (640, 480)},
-                    transform=Transform(0)
-                )),
-            ])
-        
+
+        configs.extend([
+            ("1280x720 RGB888 with transform", lambda: camera.create_video_configuration(
+                main={"size": (1280, 720), "format": "RGB888"},
+                transform=Transform(0)
+            )),
+            ("640x480 RGB888 with transform", lambda: camera.create_video_configuration(
+                main={"size": (640, 480), "format": "RGB888"},
+                transform=Transform(0)
+            )),
+            ("640x480 XRGB8888 with transform", lambda: camera.create_video_configuration(
+                main={"size": (640, 480), "format": "XRGB8888"},
+                transform=Transform(0)
+            )),
+            ("640x480 with transform", lambda: camera.create_video_configuration(
+                main={"size": (640, 480)},
+                transform=Transform(0)
+            )),
+        ])
         configs.extend([
             ("1280x720 RGB888", lambda: camera.create_video_configuration(
                 main={"size": (1280, 720), "format": "RGB888"}
@@ -579,7 +554,14 @@ def init_camera():
                 except Exception as e:
                     print(f"  Warning: Could not set frame rate: {e}")
                 
-                print(f"✓ Camera initialized successfully with config: {config_name}")
+                # Store which config worked for status/UI
+                try:
+                    cfg = camera.camera_configuration()
+                    size = cfg.get('main', {}).get('size', (0, 0))
+                except Exception:
+                    size = (0, 0)
+                camera_config_info = {'name': config_name, 'resolution': list(size)}
+                print(f"✓ Camera initialized: config={config_name}, resolution={size[0]}x{size[1]}")
                 return True
             except Exception as e:
                 print(f"  Failed: {e}")
@@ -1075,72 +1057,6 @@ def process_video_background(vid_file, out_file, imu_buf):
         processing_result = {'status': 'error', 'message': f'Processing error: {str(e)}'}
         is_processing = False
 
-@app.route('/stop_session', methods=['POST'])
-def stop_session():
-    """Stop recording and start background processing (returns immediately)"""
-    global is_recording, is_processing, processing_status, processing_result, output_file, video_file, imu_file, imu_recording_buffer
-    
-    if not is_recording:
-        return jsonify({'status': 'error', 'message': 'No session running'}), 400
-    
-    # Stop recording
-    is_recording = False
-    is_processing = True
-    processing_status = "Stopping video recording..."
-    processing_result = None  # Clear previous results
-    
-    # Copy IMU buffer before clearing
-    imu_buffer_copy = list(imu_recording_buffer)
-    
-    # Stop video writer (with lock to prevent race condition)
-    global video_writer
-    time.sleep(0.1)  # Let worker thread finish current frame
-    with video_writer_lock:
-        if video_writer is not None:
-            try:
-                print("Stopping video recording...")
-                video_writer.release()
-                video_writer = None
-                print(f"✓ Video saved: {video_file}")
-            except Exception as e:
-                print(f"Error stopping video recording: {e}")
-                video_writer = None
-    
-    # Save IMU data to separate file
-    if imu_file and imu_buffer_copy:
-        try:
-            with open(imu_file, 'w') as f:
-                json.dump({'imu_data': imu_buffer_copy}, f, indent=2)
-            print(f"✓ IMU data saved: {imu_file} ({len(imu_buffer_copy)} samples)")
-        except Exception as e:
-            print(f"Error saving IMU data: {e}")
-    
-    # Check video file exists
-    if not video_file or not os.path.exists(video_file):
-        is_processing = False
-        processing_status = ""
-        output_file = None
-        video_file = None
-        imu_file = None
-        return jsonify({'status': 'error', 'message': 'Video file not found'}), 500
-    
-    # Start background processing thread with IMU data
-    vid_file = video_file
-    out_file = output_file
-    output_file = None
-    video_file = None
-    imu_file = None
-    
-    Thread(target=process_video_background, args=(vid_file, out_file, imu_buffer_copy), daemon=True).start()
-    
-    return jsonify({
-        'status': 'success',
-        'message': 'Recording stopped, processing started in background',
-        'video_file': vid_file,
-        'output_file': out_file,
-        'imu_samples': len(imu_buffer_copy)
-    })
-
 @app.route('/status', methods=['GET'])
 def get_status():
     """Get current session status including processing state and results
@@ -1148,7 +1064,7 @@ def get_status():
     This endpoint is polled frequently by the client (every 1 second) to keep
     the connection alive during long operations and provide real-time updates.
     """
-    global is_recording, is_processing, processing_status, processing_result, output_file, camera, current_frame, model
+    global is_recording, is_processing, processing_status, processing_result, output_file, camera, current_frame, model, camera_config_info
     try:
         response = {
             'is_recording': is_recording,
@@ -1157,6 +1073,7 @@ def get_status():
             'output_file': output_file,
             'camera_initialized': camera is not None,
             'camera_working': camera is not None and current_frame is not None,
+            'camera_config': camera_config_info,
             'model_loaded': model is not None,
             'imu_connected': is_imu_connected(),
             'timestamp': time.time()
@@ -1178,108 +1095,6 @@ def get_status():
         print(f"Error in get_status: {e}")
         return jsonify({'error': str(e)}), 500
 
-@app.route('/get_results', methods=['GET'])
-def get_results():
-    """Get the results of the last processing run"""
-    global processing_result, is_processing
-    if is_processing:
-        return jsonify({'status': 'processing', 'message': 'Processing still in progress'}), 202
-    if processing_result is None:
-        return jsonify({'status': 'error', 'message': 'No results available'}), 404
-    return jsonify(processing_result)
-
-@app.route('/run_inference', methods=['POST', 'GET'])
-def run_inference():
-    """Run model inference on a specific session file"""
-    json_path = None
-    if request.method == 'POST':
-        data = request.get_json() or {}
-        json_path = data.get('json_path')
-    else:
-        json_path = request.args.get('json_path')
-    
-    if not json_path:
-        return jsonify({'status': 'error', 'message': 'No json_path provided'}), 400
-    
-    if not os.path.exists(json_path):
-        return jsonify({'status': 'error', 'message': f'File not found: {json_path}'}), 404
-    
-    print(f"Running FoG inference on {json_path}...")
-    predictions, error = run_inference_on_session(json_path)
-    
-    if error:
-        return jsonify({'status': 'error', 'message': error}), 500
-    
-    # Calculate probability statistics
-    probabilities = [p['probability'] for p in predictions]
-    min_prob = float(np.min(probabilities))
-    max_prob = float(np.max(probabilities))
-    mean_prob = float(np.mean(probabilities))
-    count_above_025 = sum(1 for p in probabilities if p > PREDICTION_THRESHOLD)
-    count_above_05 = sum(1 for p in probabilities if p > 0.5)
-    pct_above_025 = round(count_above_025 / len(probabilities) * 100, 2) if probabilities else 0
-    pct_above_05 = round(count_above_05 / len(probabilities) * 100, 2) if probabilities else 0
-    
-    # Load the existing file and add FoG predictions
-    with open(json_path, 'r') as f:
-        session_data = json.load(f)
-    
-    pose_data = session_data.get('pose_data', [])
-    pred_lookup = {p['timestamp']: {'prediction': p['prediction'], 'probability': p['probability']} for p in predictions}
-    fog_count = 0
-    
-    for frame in pose_data:
-        frame_ts = frame['timestamp']
-        if frame_ts in pred_lookup:
-            frame['FoG'] = pred_lookup[frame_ts]['prediction']
-            frame['FoG_probability'] = pred_lookup[frame_ts]['probability']
-        else:
-            closest_pred = None
-            min_diff = float('inf')
-            for pred in predictions:
-                diff = abs(pred['timestamp'] - frame_ts)
-                if diff < min_diff and diff < 0.1:
-                    min_diff = diff
-                    closest_pred = pred
-            frame['FoG'] = closest_pred['prediction'] if closest_pred else None
-            frame['FoG_probability'] = closest_pred['probability'] if closest_pred else None
-        
-        if frame.get('FoG') == 1:
-            fog_count += 1
-    
-    # Update session info with inference results and probability statistics
-    session_data['session_info']['inference_complete'] = True
-    session_data['session_info']['inference_timestamp'] = time.time()
-    session_data['session_info']['fog_frames'] = fog_count
-    session_data['session_info']['fog_percentage'] = round(fog_count / len(pose_data) * 100, 2) if pose_data else 0
-    session_data['session_info']['probability_stats'] = {
-        'min': min_prob,
-        'max': max_prob,
-        'mean': mean_prob,
-        'count_above_0.25': count_above_025,
-        'count_above_0.5': count_above_05,
-        'percentage_above_0.25': pct_above_025,
-        'percentage_above_0.5': pct_above_05
-    }
-    session_data['pose_data'] = pose_data
-    
-    # Save updated file
-    with open(json_path, 'w') as f:
-        json.dump(session_data, f, indent=2)
-    
-    print(f"✓ Inference complete! FoG detected in {fog_count}/{len(pose_data)} frames ({session_data['session_info']['fog_percentage']}%)")
-    print(f"  Probability Stats:")
-    print(f"    Min: {min_prob:.4f}, Max: {max_prob:.4f}, Mean: {mean_prob:.4f}")
-    print(f"    Above 0.25: {count_above_025}/{len(probabilities)} ({pct_above_025}%)")
-    print(f"    Above 0.5: {count_above_05}/{len(probabilities)} ({pct_above_05}%)")
-    
-    return jsonify({
-        'status': 'success',
-        'message': 'Inference complete, file updated with FoG predictions',
-        'file': json_path,
-        'probability_stats': session_data['session_info']['probability_stats']
-    })
-
 @app.route('/api/imu-data')
 def get_imu_data():
     """Get latest IMU data with error handling and keep-alive"""
@@ -1290,11 +1105,6 @@ def get_imu_data():
             resp = jsonify({
                 'latest': imu_data,
                 'history': {
-                    'accel': {
-                        'x': list(imu_history['accel']['x']),
-                        'y': list(imu_history['accel']['y']),
-                        'z': list(imu_history['accel']['z'])
-                    },
                     'gyro': {
                         'x': list(imu_history['gyro']['x']),
                         'y': list(imu_history['gyro']['y']),
@@ -1306,8 +1116,8 @@ def get_imu_data():
             })
         else:
             resp = jsonify({
-                'latest': {'accel': {'x': 0, 'y': 0, 'z': 0}, 'gyro': {'x': 0, 'y': 0, 'z': 0}},
-                'history': {'accel': {'x': [], 'y': [], 'z': []}, 'gyro': {'x': [], 'y': [], 'z': []}, 'timestamps': []},
+                'latest': {'gyro': {'x': 0, 'y': 0, 'z': 0}},
+                'history': {'gyro': {'x': [], 'y': [], 'z': []}, 'timestamps': []},
                 'timestamp': time.time()
             })
         
@@ -1486,33 +1296,6 @@ def imu_status():
     return jsonify({
         'connected': connected,
         'device': imu_device.device_name if connected and imu_device else None
-    })
-
-@app.route('/list_sessions', methods=['GET'])
-def list_sessions():
-    """List all recorded sessions"""
-    sessions = []
-    if os.path.exists(OUTPUT_DIR):
-        for filename in sorted(os.listdir(OUTPUT_DIR)):
-            if filename.endswith('.json'):
-                filepath = os.path.join(OUTPUT_DIR, filename)
-                try:
-                    with open(filepath, 'r') as f:
-                        data = json.load(f)
-                        session_info = data.get('session_info', {})
-                        sessions.append({
-                            'filename': filename,
-                            'filepath': filepath,
-                            'start_time': session_info.get('start_time'),
-                            'end_time': session_info.get('end_time'),
-                            'total_frames': session_info.get('total_frames', 0)
-                        })
-                except:
-                    pass
-    
-    return jsonify({
-        'status': 'success',
-        'sessions': sessions
     })
 
 def signal_handler(sig, frame):

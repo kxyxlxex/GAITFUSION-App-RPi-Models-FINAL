@@ -248,6 +248,10 @@
                     <span id="cameraStatus" class="status-value">Checking...</span>
                 </div>
                 <div class="status-item">
+                    <span class="status-label">Camera Config:</span>
+                    <span id="cameraConfig" class="status-value">-</span>
+                </div>
+                <div class="status-item">
                     <span class="status-label">IMU Status:</span>
                     <span id="imuStatus" class="status-value">Not connected</span>
                 </div>
@@ -575,6 +579,7 @@
 
         function updateCameraStatus(data) {
             const cameraStatusEl = document.getElementById('cameraStatus');
+            const cameraConfigEl = document.getElementById('cameraConfig');
             if (data.camera_initialized && data.camera_working) {
                 cameraStatusEl.textContent = '✓ Working';
                 cameraStatusEl.className = 'status-value camera-working';
@@ -584,6 +589,14 @@
             } else {
                 cameraStatusEl.textContent = '✗ Not initialized';
                 cameraStatusEl.className = 'status-value camera-error';
+            }
+            // Show which config worked
+            if (data.camera_config && data.camera_config.name) {
+                const res = data.camera_config.resolution;
+                const resStr = res && res[0] && res[1] ? ` (${res[0]}×${res[1]})` : '';
+                cameraConfigEl.textContent = data.camera_config.name + resStr;
+            } else {
+                cameraConfigEl.textContent = '-';
             }
             
             // Update model status
