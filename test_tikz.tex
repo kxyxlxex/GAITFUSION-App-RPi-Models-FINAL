@@ -1,0 +1,131 @@
+\documentclass[tikz,border=15pt]{standalone}
+\usepackage{amsmath}
+\usetikzlibrary{positioning, arrows.meta, shapes.geometric, calc}
+
+\begin{document}
+\begin{tikzpicture}[
+    >=Stealth,
+    node distance=1.5cm and 5cm,
+    lstm_f/.style={rectangle, draw=green!60!black, fill=green!5, thick, minimum width=2.2cm, minimum height=1.2cm, align=center, rounded corners=2pt},
+    lstm_b/.style={rectangle, draw=orange!80!black, fill=orange!5, thick, minimum width=2.2cm, minimum height=1.2cm, align=center, rounded corners=2pt},
+    concat/.style={circle, draw=blue!60!black, fill=blue!5, thick, inner sep=1pt, minimum size=0.6cm},
+    dropout/.style={rectangle, draw=red!60!black, fill=red!5, thick, dashed, minimum width=3.5cm, minimum height=0.8cm, align=center},
+    input/.style={rectangle, draw=black!60, fill=gray!10, thick, minimum width=1.5cm, minimum height=0.8cm, align=center},
+    output/.style={rectangle, draw=purple!60!black, fill=purple!5, thick, minimum width=2cm, minimum height=0.8cm, align=center}
+]
+
+% ====================
+% TIME STEPS (Inputs)
+% ====================
+\node[input] (x2) {$x_t$};
+\node[input, left=5cm of x2] (x1) {$x_{t-1}$};
+\node[input, right=5cm of x2] (x3) {$x_{t+1}$};
+
+% ====================
+% LAYER 1: BiLSTM (32)
+% ====================
+% Forward LSTM
+\node[lstm_f, above=2cm of x1, xshift=-1.3cm] (f1_1) {LSTM (32)\\$\overrightarrow{h}_{t-1}$};
+\node[lstm_f, above=2cm of x2, xshift=-1.3cm] (f1_2) {LSTM (32)\\$\overrightarrow{h}_t$};
+\node[lstm_f, above=2cm of x3, xshift=-1.3cm] (f1_3) {LSTM (32)\\$\overrightarrow{h}_{t+1}$};
+
+% Backward LSTM
+\node[lstm_b, above=2cm of x1, xshift=1.3cm] (b1_1) {LSTM (32)\\$\overleftarrow{h}_{t-1}$};
+\node[lstm_b, above=2cm of x2, xshift=1.3cm] (b1_2) {LSTM (32)\\$\overleftarrow{h}_t$};
+\node[lstm_b, above=2cm of x3, xshift=1.3cm] (b1_3) {LSTM (32)\\$\overleftarrow{h}_{t+1}$};
+
+% Inputs -> L1
+\draw[->, thick] (x1.north) |- ([yshift=-0.5cm]f1_1.south) -- (f1_1.south);
+\draw[->, thick] (x1.north) |- ([yshift=-0.5cm]b1_1.south) -- (b1_1.south);
+\draw[->, thick] (x2.north) |- ([yshift=-0.5cm]f1_2.south) -- (f1_2.south);
+\draw[->, thick] (x2.north) |- ([yshift=-0.5cm]b1_2.south) -- (b1_2.south);
+\draw[->, thick] (x3.north) |- ([yshift=-0.5cm]f1_3.south) -- (f1_3.south);
+\draw[->, thick] (x3.north) |- ([yshift=-0.5cm]b1_3.south) -- (b1_3.south);
+
+% L1 Recurrent Connections
+\draw[->, thick] (f1_1.east) -- (f1_2.west);
+\draw[->, thick] (f1_2.east) -- (f1_3.west);
+\draw[<-, thick] (b1_1.east) -- (b1_2.west);
+\draw[<-, thick] (b1_2.east) -- (b1_3.west);
+
+% L1 Concatenation
+\node[concat, above=3.8cm of x1] (c1_1) {$\oplus$};
+\node[concat, above=3.8cm of x2] (c1_2) {$\oplus$};
+\node[concat, above=3.8cm of x3] (c1_3) {$\oplus$};
+
+\draw[->, thick] (f1_1.north) |- (c1_1.west);
+\draw[->, thick] (b1_1.north) |- (c1_1.east);
+\draw[->, thick] (f1_2.north) |- (c1_2.west);
+\draw[->, thick] (b1_2.north) |- (c1_2.east);
+\draw[->, thick] (f1_3.north) |- (c1_3.west);
+\draw[->, thick] (b1_3.north) |- (c1_3.east);
+
+% L1 Dropout
+\node[dropout, above=0.6cm of c1_1] (d1_1) {Dropout (0.2)};
+\node[dropout, above=0.6cm of c1_2] (d1_2) {Dropout (0.2)};
+\node[dropout, above=0.6cm of c1_3] (d1_3) {Dropout (0.2)};
+
+\draw[->, thick, dashed] (c1_1.north) -- (d1_1.south);
+\draw[->, thick, dashed] (c1_2.north) -- (d1_2.south);
+\draw[->, thick, dashed] (c1_3.north) -- (d1_3.south);
+
+% ====================
+% LAYER 2: BiLSTM (16)
+% ====================
+\node[lstm_f, above=2cm of d1_1, xshift=-1.3cm] (f2_1) {LSTM (16)\\$\overrightarrow{h}'_{t-1}$};
+\node[lstm_f, above=2cm of d1_2, xshift=-1.3cm] (f2_2) {LSTM (16)\\$\overrightarrow{h}'_t$};
+\node[lstm_f, above=2cm of d1_3, xshift=-1.3cm] (f2_3) {LSTM (16)\\$\overrightarrow{h}'_{t+1}$};
+
+\node[lstm_b, above=2cm of d1_1, xshift=1.3cm] (b2_1) {LSTM (16)\\$\overleftarrow{h}'_{t-1}$};
+\node[lstm_b, above=2cm of d1_2, xshift=1.3cm] (b2_2) {LSTM (16)\\$\overleftarrow{h}'_t$};
+\node[lstm_b, above=2cm of d1_3, xshift=1.3cm] (b2_3) {LSTM (16)\\$\overleftarrow{h}'_{t+1}$};
+
+\draw[->, thick] (d1_1.north) |- ([yshift=-0.5cm]f2_1.south) -- (f2_1.south);
+\draw[->, thick] (d1_1.north) |- ([yshift=-0.5cm]b2_1.south) -- (b2_1.south);
+\draw[->, thick] (d1_2.north) |- ([yshift=-0.5cm]f2_2.south) -- (f2_2.south);
+\draw[->, thick] (d1_2.north) |- ([yshift=-0.5cm]b2_2.south) -- (b2_2.south);
+\draw[->, thick] (d1_3.north) |- ([yshift=-0.5cm]f2_3.south) -- (f2_3.south);
+\draw[->, thick] (d1_3.north) |- ([yshift=-0.5cm]b2_3.south) -- (b2_3.south);
+
+\draw[->, thick] (f2_1.east) -- (f2_2.west);
+\draw[->, thick] (f2_2.east) -- (f2_3.west);
+\draw[<-, thick] (b2_1.east) -- (b2_2.west);
+\draw[<-, thick] (b2_2.east) -- (b2_3.west);
+
+% L2 Concatenation
+\node[concat, above=3.8cm of d1_1] (c2_1) {$\oplus$};
+\node[concat, above=3.8cm of d1_2] (c2_2) {$\oplus$};
+\node[concat, above=3.8cm of d1_3] (c2_3) {$\oplus$};
+
+\draw[->, thick] (f2_1.north) |- (c2_1.west);
+\draw[->, thick] (b2_1.north) |- (c2_1.east);
+\draw[->, thick] (f2_2.north) |- (c2_2.west);
+\draw[->, thick] (b2_2.north) |- (c2_2.east);
+\draw[->, thick] (f2_3.north) |- (c2_3.west);
+\draw[->, thick] (b2_3.north) |- (c2_3.east);
+
+% L2 Dropout
+\node[dropout, above=0.6cm of c2_1] (d2_1) {Dropout (0.2)};
+\node[dropout, above=0.6cm of c2_2] (d2_2) {Dropout (0.2)};
+\node[dropout, above=0.6cm of c2_3] (d2_3) {Dropout (0.2)};
+
+\draw[->, thick, dashed] (c2_1.north) -- (d2_1.south);
+\draw[->, thick, dashed] (c2_2.north) -- (d2_2.south);
+\draw[->, thick, dashed] (c2_3.north) -- (d2_3.south);
+
+% ====================
+% BRANCH OUTPUTS
+% ====================
+\node[output, above=0.8cm of d2_1] (y1) {$s_{t-1} \in \mathbb{R}^{32}$};
+\node[output, above=0.8cm of d2_2] (y2) {$s_t \in \mathbb{R}^{32}$};
+\node[output, above=0.8cm of d2_3] (y3) {$s_{t+1} \in \mathbb{R}^{32}$};
+
+\draw[->, thick] (d2_1.north) -- (y1.south);
+\draw[->, thick] (d2_2.north) -- (y2.south);
+\draw[->, thick] (d2_3.north) -- (y3.south);
+
+% Multimodal connection hint
+\node[above=0.5cm of y2, font=\itshape\small] {To Multimodal Concatenation};
+
+\end{tikzpicture}
+\end{document}

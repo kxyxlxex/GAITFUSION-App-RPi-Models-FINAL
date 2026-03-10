@@ -1,24 +1,31 @@
+# Hybrid Model Converter - Train on ALL subjects EXCEPT Subject 34
+# Saves model as CoreML package (.mlpackage)
 
-# Hybrid: plots a single AUROC curve (averaged of all)
-# Stores ROC DATA!
-# Seed Settings, yay!
+import subprocess, sys
+subprocess.run([sys.executable, '-m', 'pip', 'install', 'coremltools', 'tf2onnx', 'onnx', '-q'], check=True)
+
 import os, re, glob, json
 import random
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from sklearn.model_selection import LeaveOneGroupOut
-from sklearn.preprocessing import StandardScaler
+import coremltools as ct
+import tf2onnx
+import onnx
 from sklearn.metrics import (
     f1_score, precision_score, recall_score, roc_auc_score,
     precision_recall_curve, average_precision_score, accuracy_score, roc_curve
 )
+
 import tensorflow as tf
 from tensorflow.keras.layers import Input, Bidirectional, LSTM, Dropout, Dense, Concatenate
 from tensorflow.keras.models import Model
 from tensorflow.keras.callbacks import ReduceLROnPlateau
 from tensorflow.keras.metrics import Precision, Recall, AUC
 from tensorflow.keras.optimizers import Adam
+
+print(f"TensorFlow version: {tf.__version__}")
+print(f"Keras version (tf.keras): {tf.keras.__version__}")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # REPRODUCIBILITY SETTINGS
@@ -60,7 +67,7 @@ NUM_KEYPOINTS = len(LOWER_BODY_INDICES)
 # Window Config
 WIN_SEC = 10
 POSE_RATE = 30
-WIN_SIZE_IMU = WIN_SEC * IMU_HZ        # 1000 samples at 100Hz
+WIN_SIZE_IMU = WIN_SEC * IMU_HZ        # 1280 samples at 128Hz
 WIN_SIZE_POSE = WIN_SEC * POSE_RATE     # 300 samples at 30Hz
 WINDOW_PTS = WIN_SEC * POSE_RATE        # 300 samples at 30Hz (downsampled)
 
@@ -71,26 +78,25 @@ ENABLE_SMOOTHING = True
 SMOOTHING_WINDOW = 3
 PASS_CONFIDENCE_SCORES = False
 
-# Blacklists
-TRAINING_BLACKLIST = []  # Subjects completely excluded from dataset
-LOSO_BLACKLIST = [22, 26, 28, 17, 35, 13, 10, 12, 25, 34, 24, 29, 4, 5]  # Subjects skipped during LOSO
+# Training Config - TRAIN ON ALL SUBJECTS EXCEPT SUBJECT 34
+TRAINING_BLACKLIST = []  # No subjects excluded from dataset
+TEST_SUBJECT = 34  # Subject 34 is held out for testing
+MODEL_OUTPUT_PATH = 'fog_hybrid_model.mlpackage'
 
-print("═══ FoG Detection with Hybrid (IMU + Pose) Model ═══")
+print("═══ FoG Hybrid Model Converter ═══")
+print(f"Training Strategy: ALL subjects EXCEPT Subject {TEST_SUBJECT}")
 print(f"Using {len(IMU_FEATURES)} IMU features and {NUM_KEYPOINTS} pose keypoints")
 print(f"Window size: {WINDOW_PTS} frames ({WIN_SEC}s @ {POSE_RATE}Hz)")
 print(f"Smoothing: {'ENABLED' if ENABLE_SMOOTHING else 'DISABLED'}" + 
       (f" (window={SMOOTHING_WINDOW})" if ENABLE_SMOOTHING else ""))
 print(f"Confidence scores: {'INCLUDED' if PASS_CONFIDENCE_SCORES else 'EXCLUDED'} in pose features")
-print(f"Training blacklist: {TRAINING_BLACKLIST}")
-print(f"LOSO blacklist: {LOSO_BLACKLIST}")
-print(f"Threshold optimization: ENABLED (find optimal threshold per fold)")
-print(f"Training metrics threshold: {'OPTIMAL' if USE_OPTIMAL_THRESHOLD_FOR_TRAINING else 'DEFAULT'}")
+print(f"CoreML package: {MODEL_OUTPUT_PATH}")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # UTILITY FUNCTIONS
 # ═══════════════════════════════════════════════════════════════════════════════
 def downsample_imu(arr, target_length):
-    """Downsample IMU data from 100Hz to 30Hz using averaging."""
+    """Downsample IMU data from 128Hz to 30Hz using averaging."""
     arr = np.asarray(arr)
     n = arr.shape[0]
     step = n / target_length
@@ -187,18 +193,6 @@ def load_json_keypoints_with_bbox(json_path):
     
     return np.array(keypoint_frames), np.array(bbox_frames)
 
-def downsample_labels(arr, target_length):
-    """Downsample binary labels to match pose sequence length."""
-    arr = np.asarray(arr)
-    n, step = arr.shape[0], arr.shape[0] / target_length
-    out = np.empty(target_length, int) if arr.ndim == 1 else np.zeros((target_length, arr.shape[1]))
-    
-    for i in range(target_length):
-        lo, hi = int(i * step), int((i + 1) * step) or int(i * step) + 1
-        out[i] = int(arr[lo:hi].any()) if arr.ndim == 1 else arr[lo:hi].mean(axis=0)
-    
-    return out
-
 def find_optimal_threshold(y_true, y_pred_proba):
     """Find the threshold that maximizes F1 score on training data."""
     thresholds = np.arange(0.1, 0.9, 0.05)
@@ -215,7 +209,7 @@ def find_optimal_threshold(y_true, y_pred_proba):
     return best_threshold, best_f1
 
 def build_hybrid_model():
-    """Build hybrid model combining IMU and pose features."""
+    """Build hybrid model combining IMU and pose features (same as tfapp.py expects)."""
     # IMU branch
     imu_input = Input(shape=(WINDOW_PTS, len(IMU_FEATURES)), name='imu_input')
     imu_branch = Bidirectional(LSTM(32, return_sequences=True), name='imu_bilstm1')(imu_input)
@@ -303,7 +297,7 @@ else:
 # ═══════════════════════════════════════════════════════════════════════════════
 # DATA LOADING AND PROCESSING
 # ═══════════════════════════════════════════════════════════════════════════════
-print("\n═══ Loading and Processing Data ═══")
+print("\n═══ Loading Data ═══")
 
 # Initialize containers for all data
 all_imu_windows, all_pose_windows, all_labels, all_subjects = [], [], [], []
@@ -317,9 +311,10 @@ for imu_file in glob.glob(os.path.join(IMU_DIR, '*')):
         continue
         
     subject, video_num = basename.split('_')[0], basename.split('_')[1].replace('.txt', '')
+    subject_number = int(subject.replace('SUB', ''))
     
     # Skip subjects that are blacklisted from training
-    if int(subject.replace('SUB', '')) in TRAINING_BLACKLIST:
+    if subject_number in TRAINING_BLACKLIST:
         continue
     
     try:
@@ -349,7 +344,7 @@ for imu_file in glob.glob(os.path.join(IMU_DIR, '*')):
         if len(pose_data) < WIN_SIZE_POSE:
             continue
             
-        # Process IMU data - DO IT INDEPENDENTLY LIKE IMU MODEL
+        # Process IMU data
         imu_raw = df[IMU_FEATURES].values
         labels_raw = df[LABEL_COL].values
         
@@ -360,7 +355,7 @@ for imu_file in glob.glob(os.path.join(IMU_DIR, '*')):
         else:
             uncalibrated_files += 1
         
-        # Create sliding windows for IMU data (like IMU model)
+        # Create sliding windows for IMU data
         n_samples = len(imu_raw)
         n_windows = (n_samples - WIN_SIZE_IMU) // WIN_SIZE_IMU + 1
         
@@ -371,16 +366,15 @@ for imu_file in glob.glob(os.path.join(IMU_DIR, '*')):
             if end > len(imu_raw):
                 break
                 
-            # Process IMU window (like IMU model)
+            # Process IMU window
             imu_window = imu_raw[start:end]      # 1280 samples at 128Hz
             imu_downsampled = downsample_imu(imu_window, WINDOW_PTS)  # 1280→300 samples
             
-            # Process labels (like IMU model)
+            # Process labels
             label_window = labels_raw[start:end]  # 1280 labels at 128Hz
             labels_downsampled = downsample_imu(label_window, WINDOW_PTS)  # 1280→300 labels
             
-            # For pose data, we need to align with the IMU window timing
-            # Calculate corresponding pose frame range
+            # For pose data, align with the IMU window timing
             pose_start = int(start * POSE_RATE / IMU_HZ)  # Convert IMU frame to pose frame
             pose_end = int(end * POSE_RATE / IMU_HZ)
             
@@ -423,11 +417,6 @@ X_pose = np.stack(all_pose_windows)
 Y = np.stack(all_labels)
 P = np.array(all_subjects)
 
-# Scale IMU features
-scaler = StandardScaler()
-ns, nt, nf = X_imu.shape
-X_imu = scaler.fit_transform(X_imu.reshape(-1, nf)).reshape(ns, nt, nf)
-
 # Process pose features
 if ENABLE_SMOOTHING:
     X_pose_processed = smooth_keypoints(X_pose, window_size=SMOOTHING_WINDOW)
@@ -452,288 +441,187 @@ print(f"Subjects: {sorted(np.unique(P))}")
 print(f"Label distribution: {np.sum(Y)}/{Y.size} = {np.sum(Y)/Y.size:.1%} positive")
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# LEAVE-ONE-SUBJECT-OUT CROSS-VALIDATION
+# SPLIT DATA - TRAIN ON ALL EXCEPT SUBJECT 34
 # ═══════════════════════════════════════════════════════════════════════════════
-print("\n═══ Leave-One-Subject-Out Cross-Validation ═══")
+print(f"\n═══ Train/Test Split: Hold Out Subject {TEST_SUBJECT} ═══")
 
-logo = LeaveOneGroupOut()
-metrics = {'f1': [], 'precision': [], 'recall': [], 'specificity': [], 'auroc': [], 'ap': [], 'accuracy': []}
-plt.figure(figsize=(12, 8))
+# Get subject numbers
+subject_numbers = np.array([int(s.replace('SUB', '')) for s in P])
 
-# Store all ROC curves for averaging
-all_fpr_curves = []
-all_tpr_curves = []
+# Split into train (all subjects except TEST_SUBJECT) and test (TEST_SUBJECT only)
+train_mask = subject_numbers != TEST_SUBJECT
+test_mask = subject_numbers == TEST_SUBJECT
 
-total_folds = skipped_folds = processed_folds = 0
+X_imu_train, X_imu_test = X_imu[train_mask], X_imu[test_mask]
+X_pose_train, X_pose_test = X_pose_features[train_mask], X_pose_features[test_mask]
+Y_train, Y_test = Y[train_mask], Y[test_mask]
+P_train, P_test = P[train_mask], P[test_mask]
 
-for fold, (train_idx, test_idx) in enumerate(logo.split(X_imu, Y, groups=P), 1):
-    total_folds += 1
-    test_subject = P[test_idx][0]
-    
-    # Split data
-    X_imu_train, X_imu_test = X_imu[train_idx], X_imu[test_idx]
-    X_pose_train, X_pose_test = X_pose_features[train_idx], X_pose_features[test_idx]
-    Y_train, Y_test = Y[train_idx], Y[test_idx]
-    
-    # Skip specific fold numbers that have issues (LOSO blacklist - skip entirely)
-    subject_number = int(test_subject.replace('SUB', ''))
-    if subject_number in LOSO_BLACKLIST:
-        skipped_folds += 1
-        print(f"\n── Fold {subject_number:02d}: Testing on {test_subject} [SKIPPED] ──")
-        print(f"  → Reason: Subject {subject_number} is in LOSO blacklist")
-        continue
-    
-    processed_folds += 1
-    print(f"\n── Fold {subject_number:02d}: Testing on {test_subject} ──")
-    
-    # Calculate sample weights for class balance
-    train_y_flat = Y_train.ravel().astype(int)
-    pos_count, neg_count = np.sum(train_y_flat), len(train_y_flat) - np.sum(train_y_flat)
-    total_count = len(train_y_flat)
-    weight_for_0, weight_for_1 = total_count / (2.0 * neg_count), total_count / (2.0 * pos_count)
-    
-    sample_weights = np.ones_like(Y_train, dtype=float)
-    sample_weights[Y_train == 0] = weight_for_0
-    sample_weights[Y_train == 1] = weight_for_1
-    
-    print(f"  → Training on {len(np.unique(P[train_idx]))} subjects, testing on 1 subject")
-    print(f"  → Training balance: {pos_count}/{total_count} = {pos_count/total_count:.3f} positive")
-    
-    test_y_flat = Y_test.ravel().astype(int)
-    print(f"  → Test balance: {np.sum(test_y_flat)}/{len(test_y_flat)} = {np.sum(test_y_flat)/len(test_y_flat):.3f} positive")
-    
-    # Build and train model
-    model = build_hybrid_model()
-    Y_train_model, Y_test_model = Y_train[..., None], Y_test[..., None]
-    
-    history = model.fit(
-        [X_imu_train, X_pose_train], Y_train_model,
-        epochs=12,
-        batch_size=16,
-        sample_weight=sample_weights,
-        shuffle=False,  # Disable shuffling for reproducibility (LOSO already handles train/test split)
-        callbacks=[ReduceLROnPlateau('loss', patience=2, factor=0.5, verbose=0)],
-        verbose=0
-    )
-    
-    print(f"  → Trained for {len(history.history['loss'])} epochs")
-    
-    # Training metrics and threshold optimization
-    train_predictions_prob = model.predict([X_imu_train, X_pose_train], verbose=0).ravel()
-    train_y_true = Y_train.ravel().astype(int)
-    
-    # Find optimal threshold on training data
-    optimal_threshold, optimal_train_f1 = find_optimal_threshold(train_y_true, train_predictions_prob)
-    
-    # Use optimal or default threshold for training metrics based on config
-    training_threshold = optimal_threshold if USE_OPTIMAL_THRESHOLD_FOR_TRAINING else DEFAULT_THRESHOLD
-    train_predictions_binary = (train_predictions_prob > training_threshold).astype(int)
-    
-    train_tn = np.sum((train_y_true == 0) & (train_predictions_binary == 0))
-    train_fp = np.sum((train_y_true == 0) & (train_predictions_binary == 1))
-    train_specificity = train_tn / (train_tn + train_fp) if (train_tn + train_fp) > 0 else 1.0
-    
-    train_f1 = f1_score(train_y_true, train_predictions_binary, zero_division=0)
-    train_precision = precision_score(train_y_true, train_predictions_binary, zero_division=0)
-    train_recall = recall_score(train_y_true, train_predictions_binary, zero_division=0)
-    train_auroc = roc_auc_score(train_y_true, train_predictions_prob)
-    
-    print(f"  → Training: F1={train_f1:.3f}, Prec={train_precision:.3f}, Rec={train_recall:.3f}, Spec={train_specificity:.3f}, AUC={train_auroc:.3f}")
-    print(f"  → Optimal threshold: {optimal_threshold:.3f} (F1={optimal_train_f1:.3f})")
-    if not USE_OPTIMAL_THRESHOLD_FOR_TRAINING:
-        print(f"  → Note: Training metrics used DEFAULT threshold ({DEFAULT_THRESHOLD}), not optimal")
-    
-    # Test predictions using optimal threshold from training
-    predictions_prob = model.predict([X_imu_test, X_pose_test], verbose=0).ravel()
-    y_true = Y_test.ravel().astype(int)
-    predictions_binary = (predictions_prob > optimal_threshold).astype(int)
-    
-    # Calculate metrics
-    f1 = f1_score(y_true, predictions_binary, zero_division=0)
-    precision = precision_score(y_true, predictions_binary, zero_division=0)
-    recall = recall_score(y_true, predictions_binary, zero_division=0)
-    
-    tn = np.sum((y_true == 0) & (predictions_binary == 0))
-    fp = np.sum((y_true == 0) & (predictions_binary == 1))
-    specificity = tn / (tn + fp) if (tn + fp) > 0 else 1.0
-    
-    auroc = roc_auc_score(y_true, predictions_prob)
-    ap = average_precision_score(y_true, predictions_prob)
-    accuracy = accuracy_score(y_true, predictions_binary)
-    
-    # Store ROC curve for averaging
-    fpr, tpr, _ = roc_curve(y_true, predictions_prob)
-    all_fpr_curves.append(fpr)
-    all_tpr_curves.append(tpr)
-    
-    print(f"  → Results: F1={f1:.3f}, Prec={precision:.3f}, Rec={recall:.3f}, Spec={specificity:.3f}")
-    print(f"            AUROC={auroc:.3f}, AP={ap:.3f}, Acc={accuracy:.3f}")
-    
-    # Store metrics
-    for metric_name, value in zip(['f1', 'precision', 'recall', 'specificity', 'auroc', 'ap', 'accuracy'],
-                                  [f1, precision, recall, specificity, auroc, ap, accuracy]):
-        metrics[metric_name].append(value)
+train_subjects = sorted(np.unique(P_train))
+test_subjects = sorted(np.unique(P_test))
+
+print(f"Training subjects ({len(train_subjects)}): {train_subjects}")
+print(f"Test subject: {test_subjects}")
+print(f"Training windows: {len(X_imu_train)}")
+print(f"Test windows: {len(X_imu_test)}")
+
+# Check class balance
+train_y_flat = Y_train.ravel().astype(int)
+test_y_flat = Y_test.ravel().astype(int)
+
+train_pos = np.sum(train_y_flat)
+train_total = len(train_y_flat)
+test_pos = np.sum(test_y_flat)
+test_total = len(test_y_flat)
+
+print(f"Training balance: {train_pos}/{train_total} = {train_pos/train_total:.3f} positive")
+print(f"Test balance: {test_pos}/{test_total} = {test_pos/test_total:.3f} positive")
+
+# Calculate sample weights for class balance (SAME AS HYBRIDMODEL.CPP)
+pos_count, neg_count = train_pos, train_total - train_pos
+total_count = train_total
+weight_for_0 = total_count / (2.0 * neg_count)
+weight_for_1 = total_count / (2.0 * pos_count)
+
+sample_weights = np.ones_like(Y_train, dtype=float)
+sample_weights[Y_train == 0] = weight_for_0
+sample_weights[Y_train == 1] = weight_for_1
+
+print(f"Class weights: 0={weight_for_0:.3f}, 1={weight_for_1:.3f}")
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# RESULTS
+# BUILD AND TRAIN MODEL (SAME AS HYBRIDMODEL.CPP)
 # ═══════════════════════════════════════════════════════════════════════════════
-print(f"\n═══ Cross-Validation Summary ═══")
-print(f"Total folds: {total_folds}, Processed: {processed_folds}, Skipped: {skipped_folds}")
-print(f"Smoothing: {'ENABLED' if ENABLE_SMOOTHING else 'DISABLED'}" + 
-      (f" (window={SMOOTHING_WINDOW})" if ENABLE_SMOOTHING else ""))
-print(f"Confidence scores: {'INCLUDED' if PASS_CONFIDENCE_SCORES else 'EXCLUDED'}")
-print(f"Threshold optimization: ENABLED (optimal threshold per fold)")
-print(f"Training metrics threshold: {'OPTIMAL' if USE_OPTIMAL_THRESHOLD_FOR_TRAINING else 'DEFAULT'}")
+print(f"\n═══ Building and Training Hybrid Model ═══")
 
-if processed_folds > 0:
-    # Create detailed results table
-    print(f"\n{'='*120}")
-    print(f"{'Fold':<4} {'Subject':<8} {'Pos%':<6} {'F1':<6} {'Prec':<6} {'Rec':<6} {'Spec':<6} {'AUC':<6} {'AP':<6} {'Acc':<6} {'Thresh':<7}")
-    print(f"{'='*120}")
-    
-    # Store results for custom averaging
-    fold_results = []
-    fold_idx = 0  # Track the actual fold index in metrics
-    
-    for fold, (train_idx, test_idx) in enumerate(logo.split(X_imu, Y, groups=P), 1):
-        test_subject = P[test_idx][0]
-        subject_number = int(test_subject.replace('SUB', ''))
-        
-        if subject_number in LOSO_BLACKLIST:
-            continue
-            
-        # Get test data for this fold
-        Y_test = Y[test_idx]
-        test_y_flat = Y_test.ravel().astype(int)
-        pos_percentage = (np.sum(test_y_flat) / len(test_y_flat)) * 100
-        
-        # Get corresponding metrics
-        fold_metrics = {
-            'f1': metrics['f1'][fold_idx] if fold_idx < len(metrics['f1']) else 0,
-            'precision': metrics['precision'][fold_idx] if fold_idx < len(metrics['precision']) else 0,
-            'recall': metrics['recall'][fold_idx] if fold_idx < len(metrics['recall']) else 0,
-            'specificity': metrics['specificity'][fold_idx] if fold_idx < len(metrics['specificity']) else 0,
-            'auroc': metrics['auroc'][fold_idx] if fold_idx < len(metrics['auroc']) else 0,
-            'ap': metrics['ap'][fold_idx] if fold_idx < len(metrics['ap']) else 0,
-            'accuracy': metrics['accuracy'][fold_idx] if fold_idx < len(metrics['accuracy']) else 0
-        }
-        
-        # Store results for averaging
-        fold_results.append({
-            'subject': subject_number,
-            'pos_percentage': pos_percentage,
-            'metrics': fold_metrics
-        })
-        
-        # Print row
-        print(f"{fold:3d}  {test_subject:<8} {pos_percentage:5.1f}% {fold_metrics['f1']:5.3f} {fold_metrics['precision']:5.3f} "
-              f"{fold_metrics['recall']:5.3f} {fold_metrics['specificity']:5.3f} {fold_metrics['auroc']:5.3f} "
-              f"{fold_metrics['ap']:5.3f} {fold_metrics['accuracy']:5.3f}")
-        
-        fold_idx += 1
-    
-    print(f"{'='*120}")
-    
-    # Custom averaging logic
-    print(f"\n═══ Custom Averaging Results ═══")
-    print(f"Excluding F1, Precision, Recall for subjects with <5% FoG")
-    
-    # Separate subjects by FoG percentage
-    low_fog_subjects = [r for r in fold_results if r['pos_percentage'] <= 5.0]
-    normal_fog_subjects = [r for r in fold_results if r['pos_percentage'] > 5.0]
-    
-    print(f"Subjects with <5% FoG: {len(low_fog_subjects)}")
-    print(f"Subjects with ≥5% FoG: {len(normal_fog_subjects)}")
-    
-    if low_fog_subjects:
-        print(f"Low FoG subjects: {[r['subject'] for r in low_fog_subjects]}")
-    
-    # Calculate averages
-    all_subjects = fold_results
-    normal_subjects = normal_fog_subjects
-    
-    # Metrics that should be averaged across ALL subjects
-    all_metrics = ['specificity', 'auroc', 'ap', 'accuracy']
-    all_avg = {}
-    for metric in all_metrics:
-        values = [r['metrics'][metric] for r in all_subjects]
-        all_avg[metric] = np.mean(values)
-        all_avg[f'{metric}_std'] = np.std(values)
-    
-    # Metrics that should only be averaged across subjects with ≥5% FoG
-    pos_metrics = ['f1', 'precision', 'recall']
-    pos_avg = {}
-    if normal_subjects:
-        for metric in pos_metrics:
-            values = [r['metrics'][metric] for r in normal_subjects]
-            pos_avg[metric] = np.mean(values)
-            pos_avg[f'{metric}_std'] = np.std(values)
-    else:
-        for metric in pos_metrics:
-            pos_avg[metric] = 0.0
-            pos_avg[f'{metric}_std'] = 0.0
-    
-    # Print results
-    print(f"\n{'Metric':<12} {'Mean':<8} {'Std':<8} {'Notes':<20}")
-    print(f"{'-'*50}")
-    
-    # Positive class metrics (only from normal subjects)
-    for metric in pos_metrics:
-        mean_val = pos_avg[metric]
-        std_val = pos_avg[f'{metric}_std']
-        notes = f"n={len(normal_subjects)}" if normal_subjects else "no valid subjects"
-        print(f"{metric.upper():<12} {mean_val:7.3f} {std_val:7.3f} {notes:<20}")
-    
-    # All subjects metrics
-    for metric in all_metrics:
-        mean_val = all_avg[metric]
-        std_val = all_avg[f'{metric}_std']
-        notes = f"n={len(all_subjects)}"
-        print(f"{metric.upper():<12} {mean_val:7.3f} {std_val:7.3f} {notes:<20}")
-    
-    # Overall summary
-    print(f"\n{'='*50}")
-    print(f"SUMMARY:")
-    print(f"  Total subjects: {len(all_subjects)}")
-    print(f"  Subjects with <5% FoG: {len(low_fog_subjects)}")
-    print(f"  Subjects with ≥5% FoG: {len(normal_subjects)}")
-    print(f"  F1/Prec/Rec calculated from: {len(normal_subjects)} subjects")
-    print(f"  Other metrics calculated from: {len(all_subjects)} subjects")
+model = build_hybrid_model()
+Y_train_model, Y_test_model = Y_train[..., None], Y_test[..., None]
 
-    # Compute average ROC curve
-    if len(all_fpr_curves) > 0:
-        # Common FPR values for interpolation (0 to 1)
-        mean_fpr = np.linspace(0, 1, 100)
-        mean_tprs = []
-        
-        for fpr, tpr in zip(all_fpr_curves, all_tpr_curves):
-            # Interpolate TPR at common FPR values
-            mean_tprs.append(np.interp(mean_fpr, fpr, tpr))
-        
-        # Average TPR across all curves
-        mean_tpr = np.mean(mean_tprs, axis=0)
-        mean_auroc = np.mean(metrics['auroc']) if len(metrics['auroc']) > 0 else 0.0
-        
-        # Store ROC data for comparison with other models
-        HYBRIDROCDATA = {
-            'fpr': mean_fpr,
-            'tpr': mean_tpr,
-            'auroc': mean_auroc,
-            'label': 'Hybrid'
-        }
-        
-        # Plot average ROC curve
-        plt.plot(mean_fpr, mean_tpr, label=f'Average ROC (AUC={mean_auroc:.3f})', linewidth=2)
-    
-    plt.xlabel('False Positive Rate')
-    plt.ylabel('True Positive Rate')
-    smoothing_status = "WITH" if ENABLE_SMOOTHING else "WITHOUT"
-    confidence_status = "WITH" if PASS_CONFIDENCE_SCORES else "WITHOUT"
-    plt.title(f'Hybrid Model Average ROC Curve (LOSO CV)\n{smoothing_status} Smoothing | {confidence_status} Confidence Scores')
-    plt.plot([0, 1], [0, 1], 'k--', label='Random Classifier', alpha=0.5)
-    plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.show()
-else:
-    print("❌ No valid folds processed!")
+# Train with SAME parameters as hybridmodel.cpp: 12 epochs, no validation, only ReduceLROnPlateau
+history = model.fit(
+    [X_imu_train, X_pose_train], Y_train_model,
+    epochs=12,
+    batch_size=16,
+    sample_weight=sample_weights,
+    shuffle=False,  # Disable shuffling for reproducibility (LOSO already handles train/test split)
+    callbacks=[ReduceLROnPlateau('loss', patience=2, factor=0.5, verbose=0)],
+    verbose=0
+)
+
+print(f"✓ Training complete! Trained for {len(history.history['loss'])} epochs")
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EVALUATE MODEL (SAME AS HYBRIDMODEL.CPP)
+# ═══════════════════════════════════════════════════════════════════════════════
+print(f"\n═══ Evaluating Model ═══")
+
+# Training metrics and threshold optimization
+train_predictions_prob = model.predict([X_imu_train, X_pose_train], verbose=0).ravel()
+train_y_true = train_y_flat
+
+# Find optimal threshold on training data
+optimal_threshold, optimal_train_f1 = find_optimal_threshold(train_y_true, train_predictions_prob)
+
+# Use optimal or default threshold for training metrics based on config
+training_threshold = optimal_threshold if USE_OPTIMAL_THRESHOLD_FOR_TRAINING else DEFAULT_THRESHOLD
+train_predictions_binary = (train_predictions_prob > training_threshold).astype(int)
+
+train_tn = np.sum((train_y_true == 0) & (train_predictions_binary == 0))
+train_fp = np.sum((train_y_true == 0) & (train_predictions_binary == 1))
+train_specificity = train_tn / (train_tn + train_fp) if (train_tn + train_fp) > 0 else 1.0
+
+train_f1 = f1_score(train_y_true, train_predictions_binary, zero_division=0)
+train_precision = precision_score(train_y_true, train_predictions_binary, zero_division=0)
+train_recall = recall_score(train_y_true, train_predictions_binary, zero_division=0)
+train_auroc = roc_auc_score(train_y_true, train_predictions_prob)
+
+print(f"Training Metrics:")
+print(f"  F1={train_f1:.3f}, Prec={train_precision:.3f}, Rec={train_recall:.3f}, Spec={train_specificity:.3f}, AUC={train_auroc:.3f}")
+print(f"  Optimal threshold: {optimal_threshold:.3f} (F1={optimal_train_f1:.3f})")
+if not USE_OPTIMAL_THRESHOLD_FOR_TRAINING:
+    print(f"  Note: Training metrics used DEFAULT threshold ({DEFAULT_THRESHOLD}), not optimal")
+
+# Test predictions using optimal threshold from training
+predictions_prob = model.predict([X_imu_test, X_pose_test], verbose=0).ravel()
+y_true = test_y_flat
+predictions_binary = (predictions_prob > optimal_threshold).astype(int)
+
+# Calculate metrics
+test_f1 = f1_score(y_true, predictions_binary, zero_division=0)
+test_precision = precision_score(y_true, predictions_binary, zero_division=0)
+test_recall = recall_score(y_true, predictions_binary, zero_division=0)
+
+tn = np.sum((y_true == 0) & (predictions_binary == 0))
+fp = np.sum((y_true == 0) & (predictions_binary == 1))
+test_specificity = tn / (tn + fp) if (tn + fp) > 0 else 1.0
+
+test_auroc = roc_auc_score(y_true, predictions_prob)
+test_ap = average_precision_score(y_true, predictions_prob)
+test_accuracy = accuracy_score(y_true, predictions_binary)
+
+print(f"Test Metrics (Subject {TEST_SUBJECT}):")
+print(f"  F1={test_f1:.3f}, Prec={test_precision:.3f}, Rec={test_recall:.3f}, Spec={test_specificity:.3f}")
+print(f"  AUROC={test_auroc:.3f}, AP={test_ap:.3f}, Acc={test_accuracy:.3f}")
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SAVE MODEL AS COREML PACKAGE
+# ═══════════════════════════════════════════════════════════════════════════════
+print(f"\n═══ Converting and Saving CoreML Model ═══")
+
+# Save as h5 first to strip optimizer state, then reload clean for CoreML conversion
+H5_PATH = 'fog_hybrid_temp.h5'
+model.save(H5_PATH, save_format='h5')
+print(f"✓ Keras model saved to {H5_PATH}")
+
+clean_model = tf.keras.models.load_model(H5_PATH, compile=False)
+print(f"✓ Clean model reloaded (no optimizer state)")
+
+pose_feat_dim = NUM_KEYPOINTS * (3 if PASS_CONFIDENCE_SCORES else 2)
+input_spec = (
+    tf.TensorSpec(shape=(1, WINDOW_PTS, len(IMU_FEATURES)), dtype=tf.float32, name='imu_input'),
+    tf.TensorSpec(shape=(1, WINDOW_PTS, pose_feat_dim),     dtype=tf.float32, name='pose_input'),
+)
+
+ONNX_PATH = 'fog_hybrid.onnx'
+onnx_model, _ = tf2onnx.convert.from_keras(clean_model, input_signature=input_spec, opset=13)
+onnx.save(onnx_model, ONNX_PATH)
+print(f"✓ ONNX model saved to {ONNX_PATH}")
+
+mlmodel = ct.convert(
+    ONNX_PATH,
+    inputs=[
+        ct.TensorType(name='imu_input',  shape=(1, WINDOW_PTS, len(IMU_FEATURES))),
+        ct.TensorType(name='pose_input', shape=(1, WINDOW_PTS, pose_feat_dim)),
+    ],
+    outputs=[ct.TensorType(name='fog_probability')],
+    minimum_deployment_target=ct.target.iOS16,
+)
+
+mlmodel.save(MODEL_OUTPUT_PATH)
+print(f"✓ CoreML model saved to {MODEL_OUTPUT_PATH}")
+
+# Test inference with CoreML model (only works on macOS/Apple Silicon)
+try:
+    test_out = mlmodel.predict({
+        'imu_input':  X_imu_test[:1].astype(np.float32),
+        'pose_input': X_pose_test[:1].astype(np.float32),
+    })
+    print(f"✓ CoreML inference test passed! Output: {test_out}")
+except Exception as e:
+    print(f"⚠ CoreML inference skipped (requires macOS): {e}")
+
+print("\n" + "="*70)
+print("MODEL CONVERSION COMPLETE!")
+print("="*70)
+print(f"Model saved to: {MODEL_OUTPUT_PATH}")
+print(f"Training subjects: {len(train_subjects)} (all except Subject {TEST_SUBJECT})")
+print(f"Test subject: {TEST_SUBJECT}")
+print(f"Optimal threshold: {optimal_threshold:.3f}")
+print(f"\nTraining Metrics:")
+print(f"  F1={train_f1:.3f}, Precision={train_precision:.3f}, Recall={train_recall:.3f}")
+print(f"  Specificity={train_specificity:.3f}, AUC={train_auroc:.3f}")
+print(f"\nTest Metrics (Subject {TEST_SUBJECT}):")
+print(f"  F1={test_f1:.3f}, Precision={test_precision:.3f}, Recall={test_recall:.3f}")
+print(f"  Specificity={test_specificity:.3f}, AUC={test_auroc:.3f}")
+print("="*70)
+

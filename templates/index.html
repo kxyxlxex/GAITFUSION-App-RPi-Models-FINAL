@@ -264,10 +264,6 @@
                     <span id="processingStatus" class="status-value processing">...</span>
                 </div>
                 <div class="status-item">
-                    <span class="status-label">Output File:</span>
-                    <span id="outputFile" class="status-value">-</span>
-                </div>
-                <div class="status-item">
                     <span class="status-label">Model Status:</span>
                     <span id="modelStatus" class="status-value">Checking...</span>
                 </div>
@@ -411,7 +407,6 @@
                     document.getElementById('startBtn').disabled = true;
                     document.getElementById('statusValue').textContent = 'Recording (auto-stops at 10s)';
                     document.getElementById('statusValue').classList.add('recording');
-                    document.getElementById('outputFile').textContent = data.output_file.split('/').pop();
                     showNotification('Recording started! Will auto-stop at 300 frames (10s)', 'success');
                     startStatusCheck();
                 } else {
@@ -635,9 +630,6 @@
                         document.getElementById('startBtn').disabled = true;
                         document.getElementById('statusValue').textContent = 'Recording (auto-stops at 10s)';
                         document.getElementById('statusValue').classList.add('recording');
-                        if (data.output_file) {
-                            document.getElementById('outputFile').textContent = data.output_file.split('/').pop();
-                        }
                         startStatusCheck();
                     } else if (data.is_processing) {
                         document.getElementById('startBtn').disabled = true;
